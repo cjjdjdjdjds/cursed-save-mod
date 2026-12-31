@@ -19,6 +19,18 @@ class VKError(Exception):
         super().__init__(f"{method}: [{code}] {message}")
 
 
+# Коды, при которых запрос имеет смысл повторить: VK сам просит подождать.
+# 1 — неизвестная ошибка, 6 — слишком много запросов в секунду, 9 — флуд,
+# 10 — внутренняя ошибка VK, 14 — капча, 29 — лимит на метод, 2222 — квота приложения.
+TRANSIENT_CODES = {1, 6, 9, 10, 14, 29, 2222}
+
+QUOTA_CODES = {2222}
+
+
+def is_transient(error) -> bool:
+    return getattr(error, "code", None) in TRANSIENT_CODES
+
+
 class LongPollFailed(Exception):
     def __init__(self, failed, data=None):
         self.failed = failed

@@ -8,6 +8,7 @@ import tempfile
 from check import analyze_file
 from config import BOLD_DELAY, MAX_FILE_SIZE, OWNER_ID, SPAM_DELAY
 from storage import storage
+from vk_api import is_transient
 from utils import (
     fmt_ts,
     parse_autoresponse_args,
@@ -337,7 +338,7 @@ class VKMod:
             except Exception as e:  # noqa: BLE001
                 failed += 1
                 log.debug(f"спам: {e}")
-                if getattr(e, "code", 0) == 6:  # слишком много запросов
+                if is_transient(e):  # лимит/флуд/квота — просто ждём
                     await asyncio.sleep(2)
             if i < count - 1:
                 await asyncio.sleep(SPAM_DELAY)

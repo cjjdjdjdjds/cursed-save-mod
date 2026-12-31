@@ -12,6 +12,7 @@ import handlers  # noqa: E402
 from config import OWNER_ID  # noqa: E402
 from handlers import VKMod, attachment_url, parse_message_event  # noqa: E402
 from storage import Storage, storage  # noqa: E402
+from vk_api import VKError, is_transient  # noqa: E402
 from utils import (  # noqa: E402
     parse_autoresponse_args,
     parse_spam_args,
@@ -117,6 +118,47 @@ def main():
     check("заглавные", to_bold("ABC") == "𝐀𝐁𝐂")
     check("цифры", to_bold("123") == "𝟏𝟐𝟑")
     check("прочее не трогаем", to_bold("привет, мир! 2") == "привет, мир! 𝟐")
+
+    print("— временные ошибки VK —")
+    check("квота 2222 — повторяем", is_transient(VKError(2222, "API quota exceeded")) is True)
+    check("лимит 6 — повторяем", is_transient(VKError(6, "too many requests")) is True)
+    check("флуд 9 — повторяем", is_transient(VKError(9, "flood control")) is True)
+    check("внутренняя 10 — повторяем", is_transient(VKError(10, "internal")) is True)
+    check("токен 5 — фатально", is_transient(VKError(5, "auth failed")) is False)
+    check("права 7 — фатально", is_transient(VKError(7, "no rights")) is False)
+
+    # 2222 не должна ронять процесс: main.verify_token повторяет запрос
+    import main as main_mod
+
+    class QuotaVK:
+        def __init__(self):
+            self.calls = 0
+
+        async def users_get(self, user_ids, fields=""):
+            self.calls += 1
+            if self.calls == 1:
+                raise VKError(2222, "API quota exceeded")
+            return [{"id": OWNER_ID, "first_name": "Владелец"}]
+
+    class BadTokenVK:
+        async def users_get(self, user_ids, fields=""):
+            raise VKError(5, "User authorization failed")
+
+    real_sleep = asyncio.sleep
+    asyncio.sleep = lambda *a, **k: real_sleep(0)
+    try:
+        quota_vk = QuotaVK()
+        profile = run(main_mod.verify_token(quota_vk, attempts=3))
+        check("2222 → повтор и профиль", profile and profile["id"] == OWNER_ID)
+        check("2222 → было 2 запроса", quota_vk.calls == 2)
+        fatal = False
+        try:
+            run(main_mod.verify_token(BadTokenVK(), attempts=3))
+        except VKError as e:
+            fatal = e.code == 5
+        check("ошибка 5 (плохой токен) — сразу наверх", fatal is True)
+    finally:
+        asyncio.sleep = real_sleep
 
     print("— разбор аргументов —")
     c, t, err = parse_spam_args("5 привет мир")
