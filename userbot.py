@@ -15,6 +15,7 @@ from telethon.errors import (
     ApiIdPublishedFloodError,
     ConnectionApiIdInvalidError,
     FloodWaitError,
+    MessageNotModifiedError,
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
@@ -33,6 +34,7 @@ from telethon.tl.types import (
 
 from config import API_CANDIDATES, SPAM_DELAY
 from storage import storage
+from utils import parse_autoresponse_args
 
 log = logging.getLogger("save-mod.userbot")
 
@@ -112,6 +114,7 @@ class Userbot:
         self.me = None
         self._handlers_client = None
         self._skip_ids: set[int] = set()
+        self.bot_id: int | None = None  # id бота-панели: его чат не перехватываем
 
     # ---------- состояние ----------
     @property
@@ -217,13 +220,40 @@ class Userbot:
             self._skip_ids.add(msg.id)
         return msg
 
+    async def notify_me(self, text: str):
+        """Служебные ответы уходят в «Избранное», чтобы собеседник их не видел."""
+        if not self.ready:
+            return
+        try:
+            msg = await self.client.send_message("me", text)
+            if msg is not None:
+                self._skip_ids.add(msg.id)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"notify_me: {e}")
+
+    def status_line(self) -> str:
+        ar = storage.get_autoresponse()
+        bold = "ВКЛ" if storage.is_bold() else "ВЫКЛ"
+        if ar["enabled"]:
+            ar_str = f"ВКЛ — «{ar['text'][:80]}», {ar['cooldown_minutes']} мин."
+        else:
+            ar_str = "ВЫКЛ"
+        return (
+            f"🟢 Аккаунт: {self.username}\n"
+            f"🅱️ Жирный: {bold}\n"
+            f"🤖 Автоответ: {ar_str}\n"
+            f"🔇 Замучено: {len(storage.get_muted_list())}"
+        )
+
     # ---------- обработчики ----------
     def _register_handlers(self):
         client = self.client
 
         @client.on(events.NewMessage(outgoing=True))
-        async def _bold_outgoing(event):
-            """Делает жирными МОИ сообщения: правит уже отправленное на месте."""
+        async def _outgoing(event):
+            """Своё исходящее: сначала /команды, потом жирный шрифт."""
+            if await self._chat_command(event):
+                return
             if not storage.is_bold():
                 return
             msg = event.message
@@ -243,10 +273,12 @@ class Userbot:
                 await client.edit_message(
                     msg, text=text, formatting_entities=entities
                 )
+            except MessageNotModifiedError:
+                pass
             except FloodWaitError as e:
                 log.warning(f"Жирный шрифт: flood wait {e.seconds}s")
             except Exception as e:  # noqa: BLE001
-                log.debug(f"Не удалось сделать жирным сообщение {msg.id}: {e}")
+                log.warning(f"Жирный шрифт: сообщение {msg.id} не отредактировано — {type(e).__name__}: {e}")
 
         @client.on(events.NewMessage(incoming=True))
         async def _on_incoming(event):
@@ -290,6 +322,164 @@ class Userbot:
                             storage.mark_autoresponded(event.chat_id)
                         except Exception as e:  # noqa: BLE001
                             log.debug(f"Автоответ не отправлен: {e}")
+
+
+    # ---------- команды прямо в чатах ----------
+    async def _chat_command(self, event) -> bool:
+        """Ловит /команды в ЛЮБОМ чате (личка с человеком, группа) и выполняет их."""
+        msg = event.message
+        text = (msg.message or "").strip()
+        if not text.startswith("/"):
+            return False
+        if self.bot_id and event.is_private and event.chat_id == self.bot_id:
+            return False  # чат с ботом-панелью — там команды обрабатывает бот
+
+        head, _, rest = text[1:].partition(" ")
+        name = head.split("@")[0].lower()
+        args = rest.strip()
+        handler = {
+            "mute": self._cmd_mute,
+            "unmute": self._cmd_unmute,
+            "dox": self._cmd_dox,
+            "spam": self._cmd_spam,
+            "bold": self._cmd_bold,
+            "autoresponse": self._cmd_autoresponse,
+            "status": self._cmd_status,
+            "help": self._cmd_help,
+            "save": self._cmd_status,
+        }.get(name)
+
+        # команды панели: в личке с человеком их тоже не отправляем собеседнику
+        panel_only = {"login", "logout", "session", "apikeys", "check", "start"}
+        if handler is None and name in panel_only and event.is_private:
+            handler = self._cmd_panel_only
+        if handler is None:
+            return False
+
+        chat = await event.get_chat()
+        if getattr(chat, "bot", False):
+            return False  # не мешаем командам для других ботов
+
+        # команда не должна остаться у собеседника
+        try:
+            await msg.delete(revoke=True)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"не удалось удалить команду: {e}")
+
+        try:
+            await handler(event, args)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"/{name} в чате: {e}")
+            await self.notify_me(f"❌ /{name}: {e}")
+        return True
+
+    async def _target(self, event, args: str):
+        """Цель: аргумент → реплай → собеседник в личке."""
+        if args:
+            return await self.resolve(args.split()[0])
+        reply = await event.message.get_reply_message()
+        if reply is not None and reply.sender_id:
+            return await self.client.get_entity(reply.sender_id)
+        if event.is_private:
+            return await event.get_chat()
+        return None
+
+    async def _cmd_mute(self, event, args: str):
+        entity = await self._target(event, args)
+        if entity is None or entity.id == self.me.id:
+            await self.notify_me("⚠️ /mute: укажи @user, ответь на сообщение или напиши в личке")
+            return
+        storage.mute_user(entity.id, getattr(entity, "username", "") or "")
+        name = getattr(entity, "first_name", "") or getattr(entity, "username", "") or entity.id
+        try:
+            await self.send_as_me(event.chat_id, "Помолчи.")
+            storage.mark_said(entity.id)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"«Помолчи.»: {e}")
+        await self.notify_me(f"🔇 Замучен {name} ({entity.id}). Его сообщения удаляются у обоих.")
+
+    async def _cmd_unmute(self, event, args: str):
+        entity = await self._target(event, args)
+        if entity is None or entity.id == self.me.id:
+            await self.notify_me("⚠️ /unmute: укажи @user или ответь на сообщение")
+            return
+        if storage.unmute_user(entity.id):
+            await self.notify_me(f"🔊 Размучен {entity.id}")
+        else:
+            await self.notify_me(f"ℹ️ {entity.id} и так не замучен")
+
+    async def _cmd_dox(self, event, args: str):
+        entity = await self._target(event, args)
+        if entity is None:
+            await self.notify_me("⚠️ /dox: укажи @user или ответь на сообщение")
+            return
+        report = await self.dox(entity)
+        await self.notify_me(report[:4000])
+
+    async def _cmd_spam(self, event, args: str):
+        parts = args.split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            await self.notify_me("⚠️ Формат: /spam 5 текст")
+            return
+        count = int(parts[0])
+        if not 1 <= count <= 1000:
+            await self.notify_me("⚠️ Количество: 1..1000")
+            return
+        await self.notify_me(f"💥 Спам {count} сообщений в этот чат…")
+        sent, failed = await self.spam(event.chat_id, parts[1].strip(), count)
+        await self.notify_me(f"✅ Спам: отправлено {sent}, ошибок {failed}")
+
+    async def _cmd_bold(self, event, args: str):
+        value = args.strip().lower()
+        if value in ("on", "вкл", "включить"):
+            storage.set_bold(True)
+        elif value in ("off", "выкл", "выключить"):
+            storage.set_bold(False)
+        elif value in ("status", "статус", ""):
+            pass
+        else:
+            storage.set_bold(not storage.is_bold())
+        state = "ВКЛ" if storage.is_bold() else "ВЫКЛ"
+        await self.notify_me(f"🅱️ Жирный шрифт: {state}")
+
+    async def _cmd_autoresponse(self, event, args: str):
+        action, text, minutes, error = parse_autoresponse_args(args)
+        if error:
+            await self.notify_me(f"⚠️ {error}")
+            return
+        if action == "off":
+            storage.disable_autoresponse()
+            await self.notify_me("🤖 Автоответ выключен")
+        elif action == "status":
+            ar = storage.get_autoresponse()
+            if ar["enabled"]:
+                await self.notify_me(f"🤖 Автоответ ВКЛ: «{ar['text']}», {ar['cooldown_minutes']} мин.")
+            else:
+                await self.notify_me("🤖 Автоответ ВЫКЛ")
+        else:
+            storage.set_autoresponse(text, minutes)
+            await self.notify_me(f"🤖 Автоответ включён: «{text}», {minutes} мин.")
+
+    async def _cmd_panel_only(self, event, args: str):
+        await self.notify_me(
+            "ℹ️ Эта команда работает только в личке с ботом-панелью "
+            "(/login, /logout, /session, /apikeys, /check, /start)."
+        )
+
+    async def _cmd_status(self, event, args: str):
+        await self.notify_me(self.status_line())
+
+    async def _cmd_help(self, event, args: str):
+        await self.notify_me(
+            "Команды можно писать в любом чате:\n"
+            "/mute — замутить (ответ / @user / собеседник в личке)\n"
+            "/unmute — размутить\n"
+            "/dox — досье\n"
+            "/spam 5 текст — спам в этот чат\n"
+            "/bold on|off — жирный для твоих сообщений\n"
+            "/autoresponse \"текст\" 5 — автоответ\n"
+            "/status — состояние"
+        )
 
     # ---------- действия ----------
     async def resolve(self, target: str | int):

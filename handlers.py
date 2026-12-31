@@ -81,6 +81,8 @@ def status_text() -> str:
 
 HELP_TEXT = (
     "📋 <b>Команды SAVE-мода</b>\n\n"
+    "💡 Любую команду можно писать <b>прямо в переписке с человеком</b> или в группе — "
+    "сессия перехватит её и удалит у собеседника. Ответы приходят в «Избранное».\n\n"
     "🔐 <b>/login</b> — подключить аккаунт: кнопка «Подключить устройство», "
     "Telegram сам спросит подтверждение.\n"
     "Запасной путь: <code>/login phone</code> — номер + код.\n"
@@ -439,6 +441,8 @@ async def _complete_login(message: Message):
         await message.answer("❌ Сессия потеряна, попробуй /login заново.")
         return
     pending_login = None
+    if message.bot is not None and userbot.bot_id is None:
+        userbot.bot_id = message.bot.id
     client = login.take_client()
     session_string = LoginSession.dump_session_for(client)
     storage.set_session(session_string)
@@ -695,9 +699,15 @@ async def cmd_bold(message: Message, command: CommandObject):
     args = (command.args or "").strip().lower()
     if args in ("on", "вкл", "включить", "enable"):
         storage.set_bold(True)
+        warn = ""
+        if not userbot.ready:
+            warn = (
+                "\n\n⚠️ <b>Сессия не подключена</b> — режим сохранён, но сообщения станут "
+                "жирными только после /login."
+            )
         await message.answer(
             "🅱️ <b>Жирный включён.</b>\n"
-            "Все твои новые сообщения в личках и группах бот будет править на жирный."
+            "Все твои новые сообщения в личках и группах бот будет править на жирный." + warn
         )
     elif args in ("off", "выкл", "выключить", "disable"):
         storage.set_bold(False)
