@@ -153,6 +153,9 @@ class FakeTGMessage:
     async def delete(self, revoke=False):
         self.deleted.append(revoke)
 
+    async def get_reply_message(self):
+        return None
+
 
 class FakeTGSender:
     def __init__(self, uid, bot=False, username=None):
@@ -168,15 +171,19 @@ class FakeTGSender:
 
 
 class FakeTGEvent:
-    def __init__(self, message, sender=None, chat_id=None, is_private=True, out=False):
+    def __init__(self, message, sender=None, chat_id=None, is_private=True, out=False, peer=None):
         self.message = message
         self.chat_id = chat_id if chat_id is not None else (sender.id if sender else 1)
         self.is_private = is_private
         self.out = out
         self._sender = sender
+        self._peer = peer
 
     async def get_sender(self):
         return self._sender
+
+    async def get_chat(self):
+        return self._peer or self._sender
 
 
 class FakeTGClient:
@@ -210,6 +217,11 @@ class FakeTGClient:
 
     def is_connected(self):
         return True
+
+    async def get_entity(self, entity):
+        if isinstance(entity, FakeTGSender):
+            return entity
+        return FakeTGSender(int(entity) if str(entity).lstrip("-").isdigit() else 1)
 
     def handler(self, name, outgoing):
         items = self.handlers.get((name, outgoing), [])
@@ -458,6 +470,48 @@ async def run():
     check("второе сообщение тоже удалено", second.deleted == [True])
 
     storage.unmute_user(TARGET_ID)
+
+    # --- команды прямо в чате с человеком ---
+    ub.bot_id = BOT_ID
+    storage.set_bold(False)
+    cmd_msg = FakeTGMessage(950, "/bold on")
+    await on_out(FakeTGEvent(cmd_msg, sender=ub.me, chat_id=777777, is_private=True,
+                             peer=FakeTGSender(777777, username="friend")))
+    check("/bold в личке включает режим", storage.is_bold())
+    check("команда удалена у собеседника", cmd_msg.deleted == [True])
+    check("отчёт ушёл в «Избранное»",
+          any(m["chat"] == "me" and "Жирный" in m["text"] for m in fake.sent))
+
+    victim2 = FakeTGSender(888999, username="victim2")
+    mute_cmd = FakeTGMessage(951, "/mute")
+    await on_out(FakeTGEvent(mute_cmd, sender=ub.me, chat_id=888999, is_private=True, peer=victim2))
+    check("/mute в личке мутит собеседника", storage.is_muted(888999))
+    check("«Помолчи.» ушло в этот чат",
+          any("Помолчи." in m["text"] and m["chat"] == 888999 for m in fake.sent))
+    storage.unmute_user(888999)
+
+    bot_cmd = FakeTGMessage(952, "/bold off")
+    await on_out(FakeTGEvent(bot_cmd, sender=ub.me, chat_id=BOT_ID, is_private=True))
+    check("чат бота-панели не перехватываем", bot_cmd.deleted == [] and storage.is_bold())
+
+    status_cmd = FakeTGMessage(953, "/status")
+    await on_out(FakeTGEvent(status_cmd, sender=ub.me, chat_id=777777, is_private=True))
+    check("/status в чате отвечает в «Избранное»",
+          any("Аккаунт:" in m["text"] for m in fake.sent))
+
+    panel_cmd = FakeTGMessage(955, "/login")
+    await on_out(FakeTGEvent(panel_cmd, sender=ub.me, chat_id=777777, is_private=True,
+                             peer=FakeTGSender(777777, username="friend")))
+    check("панельная команда не улетает собеседнику", panel_cmd.deleted == [True])
+    check("подсказка про чат с ботом",
+          any("только в личке с ботом" in m["text"] for m in fake.sent))
+
+    bad_spam = FakeTGMessage(954, "/spam abc")
+    await on_out(FakeTGEvent(bad_spam, sender=ub.me, chat_id=777777, is_private=True))
+    check("/spam в чате валидирует формат",
+          any("Формат" in m["text"] for m in fake.sent))
+
+    storage.set_bold(False)
 
     # --- автоответчик ---
     storage.set_autoresponse("Я занят", 30)

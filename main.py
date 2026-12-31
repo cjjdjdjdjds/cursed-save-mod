@@ -92,7 +92,8 @@ async def main() -> None:
 
     # Проверяем токен до запуска цикла, чтобы не крутить ретраи на мусорном токене
     try:
-        await bot.get_me()
+        me = await bot.get_me()
+        userbot.bot_id = me.id  # чат с ботом не перехватываем командами сессии
     except Exception as e:  # noqa: BLE001
         log.error(f"Токен не принят Telegram: {e}")
         if health is not None:
