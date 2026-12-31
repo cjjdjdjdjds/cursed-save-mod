@@ -93,6 +93,14 @@ class VKMod:
         except Exception as e:  # noqa: BLE001
             log.debug(f"delete {message_id}: {e}")
 
+    async def _delete_incoming(self, message_id: int, peer_id: int):
+        """Пробуем удалить у всех (сработает, если ты админ беседы),
+        иначе — хотя бы у себя."""
+        try:
+            await self.vk.delete([message_id], for_all=True, peer_id=peer_id)
+        except Exception:
+            await self._delete(message_id, peer_id=peer_id)
+
     # ---------- роутинг ----------
     async def handle(self, msg: dict):
         peer = msg.get("peer_id")
@@ -133,7 +141,7 @@ class VKMod:
             return
 
         if storage.is_muted(user_id):
-            await self._delete(msg["id"], peer_id=peer)
+            await self._delete_incoming(msg["id"], peer)
             if not storage.has_said(user_id):
                 try:
                     await self.vk.send(peer, "Помолчи.")
