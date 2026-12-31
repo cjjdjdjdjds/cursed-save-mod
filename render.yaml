@@ -1,0 +1,16 @@
+# Render Blueprint: фоновый worker с long polling.
+# Внимание: у Render background worker — платный тип сервиса (free-тариф его не даёт).
+# Бесплатные варианты: Railway (trial-кредит) / VPS / локальный docker compose.
+services:
+  - type: worker
+    name: cursed-save-mod
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
+    envVars:
+      - key: TOKEN
+        sync: false # значение вводится в дашборде Render, в git не попадает
+      - key: OWNER_ID
+        value: "8549857532"
+      - key: DATA_FILE
+        value: /app/data/data.json
