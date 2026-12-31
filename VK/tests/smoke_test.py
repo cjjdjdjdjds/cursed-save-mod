@@ -43,6 +43,7 @@ class FakeVK:
         self.history_items = []
         self.download_data = b"hello world"
         self.users = {}
+        self.deny_for_all = False
 
     async def send(self, peer_id, text, **kw):
         self.sent.append((peer_id, text))
@@ -50,6 +51,8 @@ class FakeVK:
 
     async def delete(self, ids, for_all=False, peer_id=None):
         self.deleted.append((list(ids), for_all))
+        if for_all and self.deny_for_all:
+            raise RuntimeError("[15] Access denied: только свои сообщения")
         return 1
 
     async def edit(self, peer_id, message_id, text, **kw):
@@ -180,6 +183,18 @@ def main():
     run(mod.handle(msg("ааа", out=False, peer=900, mid=11)))
     check("мут: сообщение удалено", vk.deleted[-1][0] == [11])
     check("мут: «Помолчи.» второй раз не шлём", vk.sent == [])
+    # VK не даёт удалять чужие сообщения «у всех» — мод должен скрыть их хотя бы у себя
+    st.mute_user(901, "Тест")
+    vk = FakeVK()
+    vk.deny_for_all = True
+    mod = VKMod(vk)
+    run(mod.handle(msg("мусор", out=False, peer=901, mid=13)))
+    check("мут: сначала пробуем удалить у всех",
+          vk.deleted and vk.deleted[0][0] == [13] and vk.deleted[0][1] is True)
+    check("мут: откат на удаление у себя",
+          len(vk.deleted) == 2 and vk.deleted[1][1] is False)
+    check("мут: «Помолчи.» всё равно уходит", (901, "Помолчи.") in vk.sent)
+
     vk = FakeVK()
     mod = VKMod(vk)
     run(mod.handle(msg("/unmute", peer=900, mid=12)))
