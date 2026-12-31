@@ -47,6 +47,24 @@
   токен Kate Mobile делит квоту со всеми, кто им пользуется в мире;
 - значит один токен рано или поздно упрётся в квоту — но это лечится пулом.
 
+### Проверить, годится ли токен
+
+```bash
+cd VK
+python check_token.py vk1.a.один vk1.a.второй     # или просто python check_token.py (возьмёт env)
+```
+
+Скрипт покажет владельца, выданные права, есть ли `messages`, работает ли Long Poll
+и не сидит ли приложение в квоте:
+
+```
+#1 vk1.a.AUEZPZ…: Иван Петров (vk.com/pupkin)
+   права: friends, photos, messages, offline, groups
+   messages: да, long poll: ок → ✅ подходит
+```
+
+В пул добавляй только ✅ — если `messages: НЕТ`, мод с этим токеном работать не будет.
+
 ### Собрать пул (2 минуты)
 
 1. Получи 2–3 токена на `vkhost.github.io`, каждый раз выбирая **другого клиента**
@@ -205,7 +223,8 @@ New Project → Deploy from GitHub → root directory `VK` (там есть `Doc
 ```bash
 cd VK
 python -m pyflakes *.py tests/smoke_test.py
-python tests/smoke_test.py        # 92 проверки, сеть не нужна
+python check_token.py             # проверить токены перед добавлением в пул
+python tests/smoke_test.py        # 95 проверок, сеть не нужна
 ```
 
 CI в `.github/workflows/ci.yml` гоняет оба набора (Telegram и VK) на каждый push.
