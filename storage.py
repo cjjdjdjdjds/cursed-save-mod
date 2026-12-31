@@ -17,6 +17,7 @@ class Storage:
             "autoresponse": {"enabled": False, "text": "", "cooldown_minutes": 5},
             "muted": {},  # user_id(str) -> {username, muted_at, said}
             "last_autoresponse": {},  # chat_id(str) -> timestamp
+            "saved": [],  # сохранённые сообщения (/save, /get, /list)
         }
         self.load()
 
@@ -133,6 +134,31 @@ class Storage:
     def has_said(self, user_id: int) -> bool:
         entry = self.data.get("muted", {}).get(str(user_id))
         return bool(entry and entry.get("said"))
+
+    # --- сохранённые сообщения ---
+    def saved_list(self) -> list:
+        items = self.data.get("saved")
+        if not isinstance(items, list):
+            items = []
+            self.data["saved"] = items
+        return items
+
+    def add_saved(self, entry: dict) -> int:
+        items = self.saved_list()
+        items.append(entry)
+        self.save()
+        return len(items)
+
+    def get_saved(self, number=None):
+        """number=None → последняя запись, иначе запись по номеру (с 1)."""
+        items = self.saved_list()
+        if not items:
+            return None
+        if number is None:
+            return items[-1]
+        if 1 <= number <= len(items):
+            return items[number - 1]
+        return None
 
     def get_muted_list(self) -> list:
         result = []

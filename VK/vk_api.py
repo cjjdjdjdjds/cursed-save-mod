@@ -1,5 +1,6 @@
 """Минимальный асинхронный клиент VK API + User Long Poll."""
 import asyncio
+import json
 import logging
 import random
 import time
@@ -167,6 +168,21 @@ class VK:
         if isinstance(resp, list) and resp:
             return resp[0]
         return None
+
+    async def forward(self, target_peer: int, from_peer: int, message_ids, message: str = "") -> int | None:
+        """Переслать сообщение(я) из диалога from_peer в target_peer."""
+        ids = [int(i) for i in message_ids if i]
+        if not ids:
+            return None
+        payload = json.dumps({"peer_id": int(from_peer), "message_ids": ids})
+        try:
+            return await self.send(target_peer, message, forward=payload)
+        except VKError as e:
+            if e.code not in (8, 100):
+                raise
+            return await self.send(
+                target_peer, message, forward_messages=",".join(str(i) for i in ids)
+            )
 
     async def delete(self, message_ids, for_all: bool = False, peer_id: int | None = None):
         params = {"message_ids": ",".join(str(i) for i in message_ids)}

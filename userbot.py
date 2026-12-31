@@ -242,7 +242,8 @@ class Userbot:
             f"🟢 Аккаунт: {self.username}\n"
             f"🅱️ Жирный: {bold}\n"
             f"🤖 Автоответ: {ar_str}\n"
-            f"🔇 Замучено: {len(storage.get_muted_list())}"
+            f"🔇 Замучено: {len(storage.get_muted_list())}\n"
+            f"🗂 Сохранено: {len(storage.saved_list())}"
         )
 
     # ---------- обработчики ----------
@@ -346,7 +347,9 @@ class Userbot:
             "autoresponse": self._cmd_autoresponse,
             "status": self._cmd_status,
             "help": self._cmd_help,
-            "save": self._cmd_status,
+            "save": self._cmd_save,
+            "get": self._cmd_get,
+            "list": self._cmd_list,
         }.get(name)
 
         # команды панели: в личке с человеком их тоже не отправляем собеседнику
@@ -468,6 +471,99 @@ class Userbot:
 
     async def _cmd_status(self, event, args: str):
         await self.notify_me(self.status_line())
+
+    # ---------- сохранённые сообщения ----------
+    @staticmethod
+    def _saved_preview(text: str, limit: int = 80) -> str:
+        preview = (text or "").replace("\n", " ").strip()
+        return preview[:limit] + "…" if len(preview) > limit else preview
+
+    async def _cmd_save(self, event, args: str):
+        """/save ответом на сообщение — пересылаем его в «Избранное» и запоминаем."""
+        reply = await event.message.get_reply_message()
+        if reply is None:
+            await self.notify_me(
+                "⚠️ /save работает ответом: ответь командой на сообщение, которое надо сохранить.\n"
+                "Сохраняются все вложения сообщения — /get вернёт их полностью."
+            )
+            return
+
+        sender = None
+        try:
+            sender = await reply.get_sender()
+        except Exception:  # noqa: BLE001
+            pass
+        if sender is not None:
+            name = getattr(sender, "first_name", None) or getattr(sender, "username", None) or ""
+        else:
+            name = ""
+
+        media = 1 if getattr(reply, "media", None) else 0
+        number = len(storage.saved_list()) + 1
+        try:
+            forwarded = await self.client.forward_messages("me", reply.id, event.chat_id)
+        except Exception as e:  # noqa: BLE001
+            await self.notify_me(f"❌ Не смог переслать в «Избранное»: {e}")
+            return
+        saved_id = getattr(forwarded, "id", None)
+        if not saved_id:
+            await self.notify_me("❌ Telegram не вернул id сохранённой копии")
+            return
+
+        text = reply.message or ""
+        storage.add_saved(
+            {
+                "n": number,
+                "saved_id": saved_id,
+                "chat_id": event.chat_id,
+                "source_id": reply.id,
+                "ts": int(getattr(reply, "date", None).timestamp()) if getattr(reply, "date", None) else 0,
+                "from_id": getattr(sender, "id", 0) if sender is not None else 0,
+                "from_name": name,
+                "preview": self._saved_preview(text, 120),
+                "media": media,
+            }
+        )
+        await self.notify_me(
+            f"💾 Сохранено #{number}: {self._saved_preview(text) or ('вложение' if media else '—')}\n"
+            f"Всего: {len(storage.saved_list())}. /list — список, /get — последняя, /get {number} — эта."
+        )
+
+    async def _cmd_get(self, event, args: str):
+        raw = (args or "").strip().lower()
+        number = None
+        if raw.isdigit():
+            number = int(raw)
+        elif raw not in ("", "last", "последняя"):
+            await self.notify_me("Формат: /get (последняя) или /get 3. Список — /list")
+            return
+
+        entry = storage.get_saved(number)
+        if entry is None:
+            if number is not None:
+                await self.notify_me(f"⚠️ Записи №{number} нет. Всего: {len(storage.saved_list())}.")
+            else:
+                await self.notify_me("⚠️ Пока ничего не сохранено. Ответь /save на сообщение.")
+            return
+        try:
+            await self.client.forward_messages(event.chat_id, entry.get("saved_id"), "me")
+        except Exception as e:  # noqa: BLE001
+            await self.notify_me(f"❌ Не смог отправить запись №{entry.get('n')}: {e}")
+
+    async def _cmd_list(self, event, args: str):
+        items = storage.saved_list()
+        if not items:
+            await self.notify_me("🗂 Сохранённого пока нет. Ответь /save на сообщение.")
+            return
+        lines = [f"🗂 Сохранённые сообщения ({len(items)}):", ""]
+        for i, entry in enumerate(items, 1):
+            media = entry.get("media") or 0
+            tail = " · вложение" if media else ""
+            author = entry.get("from_name") or "—"
+            preview = self._saved_preview(entry.get("preview") or "", 50)
+            lines.append(f"{i}. {author}: {preview or '—'}{tail}")
+        lines += ["", "Открыть: /get (последняя) · /get 3"]
+        await self.notify_me("\n".join(lines))
 
     async def _cmd_help(self, event, args: str):
         await self.notify_me(
