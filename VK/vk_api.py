@@ -215,6 +215,21 @@ class VK:
     def clear_user_cache(self):
         self._user_cache.clear()
 
+    # ---------- права ----------
+    async def permissions(self) -> int:
+        """Битовая маска прав токена (4096 = messages)."""
+        try:
+            return int(await self.call("account.getAppPermissions") or 0)
+        except Exception:  # noqa: BLE001
+            return -1
+
+    async def has_messages_scope(self):
+        """True/False/None (если VK не ответил)."""
+        mask = await self.permissions()
+        if mask < 0:
+            return None
+        return bool(mask & 4096)
+
     # ---------- long poll ----------
     async def lp_server(self):
         return await self.call("messages.getLongPollServer", need_pts=1, lp_version=3)
