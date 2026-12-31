@@ -1,0 +1,25 @@
+# Render Blueprint для VK-мода.
+# Тип web: у long poll нет входящего HTTP, зато Render даёт бесплатный
+# веб-сервис, а /healthz не даёт ему «упасть» по health-check.
+# Секрет VK_TOKEN вводится в дашборде (sync: false), в git не попадает.
+# PORT Render передаёт сам — приложение поднимет /healthz на этом порту.
+services:
+  - type: web
+    name: cursed-save-mod-vk
+    runtime: docker
+    dockerfilePath: ./VK/Dockerfile
+    dockerContext: ./VK
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /healthz
+    envVars:
+      - key: VK_TOKEN
+        sync: false
+      - key: VK_OWNER_ID
+        value: "1076312001"
+      - key: VK_API_VERSION
+        value: "5.199"
+      - key: VK_LP_WAIT
+        value: "25"
+      - key: VK_DATA_FILE
+        value: /app/data/data.json

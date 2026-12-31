@@ -1,0 +1,12 @@
+.env
+data.json
+data.json.tmp
+tests/
+__pycache__/
+*.pyc
+.venv/
+venv/
+README.md
+.dockerignore
+Dockerfile
+render.yaml

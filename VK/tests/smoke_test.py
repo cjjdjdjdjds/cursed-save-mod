@@ -1,0 +1,309 @@
+"""Офлайн-проверка VK-мода: фейковый транспорт VK API, без сети."""
+import asyncio
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ["VK_DATA_FILE"] = tempfile.mktemp(suffix=".json")
+os.environ.setdefault("VK_TOKEN", "test-token")
+
+import handlers  # noqa: E402
+from config import OWNER_ID  # noqa: E402
+from handlers import VKMod, attachment_url, parse_message_event  # noqa: E402
+from storage import Storage, storage  # noqa: E402
+from utils import (  # noqa: E402
+    parse_autoresponse_args,
+    parse_spam_args,
+    split_long,
+    to_bold,
+)
+
+handlers.BOLD_DELAY = 0
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ✅ {name}")
+    else:
+        FAIL += 1
+        print(f"  ❌ {name} {extra}")
+
+
+class FakeVK:
+    def __init__(self):
+        self.sent = []
+        self.deleted = []
+        self.edits = []
+        self.history_items = []
+        self.download_data = b"hello world"
+        self.users = {}
+
+    async def send(self, peer_id, text, **kw):
+        self.sent.append((peer_id, text))
+        return len(self.sent)
+
+    async def delete(self, ids, for_all=False, peer_id=None):
+        self.deleted.append((list(ids), for_all))
+        return 1
+
+    async def edit(self, peer_id, message_id, text, **kw):
+        self.edits.append((peer_id, message_id, text))
+        return 1
+
+    async def history(self, peer_id, count=50, start_message_id=None):
+        return self.history_items
+
+    async def users_get(self, user_ids, fields=""):
+        if isinstance(user_ids, int) or str(user_ids).isdigit():
+            uid = int(user_ids)
+            return [self.users.get(uid, {"id": uid, "first_name": "Иван", "last_name": "Петров"})]
+        return [self.users.get(1, {"id": 1, "first_name": "Screen", "last_name": "Name"})]
+
+    async def download(self, url, limit):
+        return self.download_data
+
+
+def fresh_storage():
+    storage.path = tempfile.mktemp(suffix=".json")
+    storage.data = {
+        "bold": False,
+        "autoresponse": {"enabled": False, "text": "", "cooldown_minutes": 5},
+        "muted": {},
+        "last_autoresponse": {},
+    }
+    return storage
+
+
+def msg(text="", out=True, peer=555, mid=10, flags=None, attachments=None):
+    if flags is None:
+        flags = 2 if out else 0
+    return {
+        "id": mid,
+        "flags": flags,
+        "peer_id": peer,
+        "ts": 1_700_000_000,
+        "text": text,
+        "attachments": attachments or [],
+        "out": out,
+    }
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def main():
+    print("— парсинг событий —")
+    ev = parse_message_event([4, 123, 2, 777, 1700000000, "привет", {"from": 777}])
+    check("список → id", ev["id"] == 123)
+    check("список → out", ev["out"] is True)
+    check("список → текст", ev["text"] == "привет")
+    ev2 = parse_message_event({"id": 5, "flags": 0, "peer_id": 9, "text": "x", "out": 0})
+    check("словарь → peer", ev2["peer_id"] == 9 and ev2["out"] is False)
+    ev3 = parse_message_event([4, 1, 0, 2, 3, "t", [{"type": "doc"}]])
+    check("вложения из списка", ev3["attachments"] == [{"type": "doc"}])
+
+    print("— жирный шрифт —")
+    check("строчные", to_bold("abc") == "𝐚𝐛𝐜")
+    check("заглавные", to_bold("ABC") == "𝐀𝐁𝐂")
+    check("цифры", to_bold("123") == "𝟏𝟐𝟑")
+    check("прочее не трогаем", to_bold("привет, мир! 2") == "привет, мир! 𝟐")
+
+    print("— разбор аргументов —")
+    c, t, err = parse_spam_args("5 привет мир")
+    check("spam ок", (c, t, err) == (5, "привет мир", None))
+    check("spam без текста", parse_spam_args("5")[2] is not None)
+    check("spam не число", parse_spam_args("много текст")[2] is not None)
+    check("spam лимит", parse_spam_args("5000 x")[2] is not None)
+    a, text, mins, err = parse_autoresponse_args('"Я занят" 15')
+    check("autoresponse ок", (a, text, mins, err) == ("set", "Я занят", 15, None))
+    check("autoresponse off", parse_autoresponse_args("off")[0] == "off")
+    check("autoresponse status", parse_autoresponse_args("")[0] == "status")
+    check("autoresponse без минут", parse_autoresponse_args('"текст"')[3] is not None)
+    check("split_long режет", len(split_long("a\n" * 5000)) > 1)
+
+    print("— вложения —")
+    url, name = attachment_url({"type": "doc", "doc": {"url": "https://x/y.pdf", "title": "y.pdf"}})
+    check("doc url", url == "https://x/y.pdf" and name == "y.pdf")
+    url, _ = attachment_url(
+        {"type": "photo", "photo": {"sizes": [{"url": "s", "width": 10, "height": 10},
+                                             {"url": "l", "width": 800, "height": 600}]}}
+    )
+    check("photo — берём большую", url == "l")
+    check("неизвестное вложение", attachment_url({"type": "audio"}) == (None, ""))
+
+    print("— хранилище —")
+    st = fresh_storage()
+    st.set_bold(True)
+    check("bold сохраняется", Storage(st.path).is_bold() is True)
+    st.mute_user(4242, "Тест")
+    check("мьют есть", st.is_muted(4242) and st.has_said(4242) is False)
+    st.mark_said(4242)
+    check("сказали «Помолчи.»", st.has_said(4242) is True)
+    check("список мьютов", st.get_muted_list() == [(4242, "Тест")])
+    check("размьют", st.unmute_user(4242) is True and st.is_muted(4242) is False)
+    check("размьют повторно", st.unmute_user(4242) is False)
+    st.set_autoresponse("занят", 5)
+    check("автоответ включён", st.get_autoresponse()["enabled"] is True)
+    check("кулдаун ещё не истёк", st.should_autorespond(555) is True)
+    st.mark_autoresponded(555)
+    check("после отправки кулдаун", st.should_autorespond(555) is False)
+    st.disable_autoresponse()
+    check("автоответ выключен", st.should_autorespond(555) is False)
+
+    print("— команды —")
+    st = fresh_storage()
+    vk = FakeVK()
+    mod = VKMod(vk)
+
+    run(mod.handle(msg("/help")))
+    check("/help удалён для всех", vk.deleted and vk.deleted[-1][1] is True)
+    check("/help → в «Избранное»", vk.sent[-1][0] == OWNER_ID and "Команды" in vk.sent[-1][1])
+
+    st = fresh_storage()
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/mute", peer=900)))
+    check("/mute: удалён", vk.deleted and vk.deleted[-1][0] == [10])
+    check("/mute: «Помолчи.» в диалог", (900, "Помолчи.") in vk.sent)
+    check("/mute: цель записана", st.is_muted(900))
+    check("/mute: отчёт владельцу", any(p == OWNER_ID and "Замучен" in t for p, t in vk.sent))
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("ааа", out=False, peer=900, mid=11)))
+    check("мут: сообщение удалено", vk.deleted[-1][0] == [11])
+    check("мут: «Помолчи.» второй раз не шлём", vk.sent == [])
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/unmute", peer=900, mid=12)))
+    check("/unmute: снят", st.is_muted(900) is False)
+    check("/unmute: отчёт", any("Размучен" in t for _, t in vk.sent))
+
+    # цель по id и по экрану
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/mute id4242", peer=OWNER_ID, mid=13)))
+    check("/mute id… ", st.is_muted(4242))
+
+    st = fresh_storage()
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/bold on")))
+    check("/bold on", st.is_bold() is True)
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("Привет, 2024!", out=True, peer=900, mid=20)))
+    check("жирный: правка своего сообщения", vk.edits and vk.edits[-1][1] == 20)
+    check("жирный: текст стал жирным", vk.edits and vk.edits[-1][2] == to_bold("Привет, 2024!"))
+    run(mod.handle(msg("/bold off")))
+    check("/bold off", st.is_bold() is False)
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("обычное", out=True, mid=21)))
+    check("жирный выключен — без правок", vk.edits == [])
+
+    st = fresh_storage()
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/spam 3 спам", peer=900, mid=30)))
+    check("спам: 3 отправки", len([s for s in vk.sent if s[1] == "спам"]) == 3)
+    check("спам: отчёт", any("Спам: отправлено 3" in t for _, t in vk.sent))
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/spam 9999 x", mid=31)))
+    check("спам: ошибка лимита", any("до 1000" in t for _, t in vk.sent))
+
+    st = fresh_storage()
+    st.set_autoresponse("Я занят", 10)
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("привет", out=False, peer=321, mid=40)))
+    check("автоответ сработал", (321, "Я занят") in vk.sent)
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("ещё раз", out=False, peer=321, mid=41)))
+    check("автоответ по кулдауну молчит", vk.sent == [])
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("в беседе", out=False, peer=2_000_000_001, mid=42)))
+    check("в беседе автоответа нет", vk.sent == [])
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    vk.users[777] = {
+        "id": 777, "first_name": "Вася", "last_name": "Пупкин", "domain": "pupkin",
+        "city": {"title": "Москва"}, "country": {"title": "Россия"}, "bdate": "1.1.1990",
+        "sex": 2, "relation": 3, "online": 1, "followers_count": 12,
+        "counters": {"friends": 100, "photos": 5, "videos": 1, "audios": 0},
+        "contacts": {"mobile_phone": "+7 999"}, "status": "на связи",
+        "is_friend": 1, "verified": 1, "can_write_private_message": 1,
+        "education": {"university_name": "МГУ"},
+    }
+    run(mod.handle(msg("/dox", peer=777, mid=43)))
+    report = "\n".join(t for _, t in vk.sent)
+    check("/dox: имя", "Вася Пупкин" in report)
+    check("/dox: телефон", "+7 999" in report)
+    check("/dox: город", "Москва" in report)
+    check("/dox: страница", "vk.com/pupkin" in report)
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/status", mid=44)))
+    check("/status", any("Статус мода" in t for _, t in vk.sent))
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    vk.download_data = b"MZ\x90\x00 hello http://evil.example/x 1.2.3.4 password"
+    run(mod.handle(msg("/check https://files.example/tool.exe", mid=45)))
+    report = "\n".join(t for _, t in vk.sent)
+    check("/check по ссылке: анализ", "Анализ файла" in report)
+    check("/check: опасно", "ОПАСНО" in report)
+    check("/check: ссылка внутри", "http://evil.example/x" in report)
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    vk.history_items = [
+        {"id": 50, "attachments": [{"type": "photo", "photo": {"sizes": [{"url": "https://p/1.jpg", "width": 9, "height": 9}]}}]},
+        {"id": 51, "attachments": [{"type": "doc", "doc": {"url": "https://d/a.zip", "title": "a.zip"}}]},
+    ]
+    vk.download_data = b"PK\x03\x04" + b"\x00" * 20
+    run(mod.handle(msg("/check", peer=800, mid=52)))
+    check("/check из истории", any("Анализ файла" in t for _, t in vk.sent))
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    vk.history_items = []
+    run(mod.handle(msg("/check", peer=801, mid=53)))
+    check("/check без файла", any("Не нашёл файл" in t for _, t in vk.sent))
+
+    print("— безопасность —")
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/mute", out=False, peer=999, mid=60)))
+    check("входящее «/mute» не команда", vk.deleted == [] and not st.is_muted(999))
+
+    vk = FakeVK()
+    mod = VKMod(vk)
+    handled = run(mod.command(msg("/неизвестно", mid=61), "/неизвестно"))
+    check("неизвестная команда не удаляется", handled is False and vk.deleted == [])
+
+    st = fresh_storage()
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("/mute 1076312001", peer=1, mid=62)))
+    check("себя мутить нельзя", st.is_muted(OWNER_ID) is False)
+
+    print()
+    print(f"Пройдено: {PASS}, провалено: {FAIL}")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
