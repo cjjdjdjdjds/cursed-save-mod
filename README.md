@@ -9,8 +9,9 @@ Telegram-аккаунт (ты) ──сессия──►  SAVE-мод  ◄─�
 
 - **Владелец:** `8549857532` (меняется `OWNER_ID`), остальным бот не отвечает.
 - **Бот-панель:** `TOKEN` от `@BotFather` — только команды и отчёты.
-- **Аккаунт:** `API_ID` + `API_HASH` (my.telegram.org), вход через `/login` → номер → код → 2FA.
+- **Аккаунт:** вход через `/login` → **QR-код** (как «Подключить устройство»); ключи API встроенные.
 - **Хостинг:** облако (Render / Railway / VPS) через Docker.
+- **Есть VK-версия:** папка [`VK/`](VK/README.md) — те же команды, но через VK User Long Poll (аккаунт `1076312001`).
 
 > Почему так: обычный бот (Bot API) видит только чаты, где он участник, и **не может** менять твои сообщения. Всё «как подключённая сессия» — это MTProto-вход в аккаунт, что и делает этот мод.
 
@@ -153,7 +154,16 @@ pip install -r requirements.txt pyflakes
 python -m pyflakes *.py tests/smoke_test.py
 python tests/smoke_test.py
 ```
-`tests/smoke_test.py` — 32 проверки без сети и токена: панель (доступ, `/login`, `/bold`, `/autoresponse`, `/status`, `/check`) и логика сессии на фейковом Telethon-клиенте (жирный шрифт с корректными UTF-16-оффсетами, удаление у обоих, «Помолчи.» один раз, кулдаун автоответа, боты/каналы игнорируются).
+`tests/smoke_test.py` — 57 проверок без сети и токена: панель (доступ, `/login`, `/bold`, `/autoresponse`, `/status`, `/check`) и логика сессии на фейковом Telethon-клиенте (жирный шрифт с корректными UTF-16-оффсетами, удаление у обоих, «Помолчи.» один раз, кулдаун автоответа, боты/каналы игнорируются).
+
+### VK-версия
+```bash
+cd VK
+pip install -r requirements.txt pyflakes
+python -m pyflakes *.py tests/smoke_test.py
+python tests/smoke_test.py     # 66 проверок, сеть не нужна
+```
+Подробности — в [`VK/README.md`](VK/README.md) (токен пользователя, `/mute`, `/dox`, `/bold`, `/autoresponse`, `/check`, деплой на Render/Docker).
 
 ## 📁 Структура
 ```
@@ -165,6 +175,7 @@ storage.py         — JSON-состояние (сессия, bold, мьюты, 
 config.py          — TOKEN / API_ID / API_HASH / SESSION
 utils.py           — парсинг аргументов, экранирование
 tests/smoke_test.py, Dockerfile, docker-compose.yml, render.yaml, CI
+VK/                — VK-версия мода (aiohttp + User Long Poll)
 ```
 
 ## ❓ Проблемы

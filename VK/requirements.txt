@@ -1,0 +1,5 @@
+# VK API + Long Poll
+aiohttp>=3.9,<4
+# EXIF и картинки в /check
+Pillow>=10.0.0
+python-dotenv>=1.0.0
