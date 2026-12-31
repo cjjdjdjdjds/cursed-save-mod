@@ -144,18 +144,25 @@ def make_message(text, user_id=OWNER_ID, chat_type=ChatType.PRIVATE, reply_to=No
 #  Фейковый клиент Telethon (для логики сессии)
 # --------------------------------------------------------------------------- #
 class FakeTGMessage:
-    def __init__(self, mid, text="", entities=None):
+    def __init__(self, mid, text="", entities=None, reply=None, media=None, date=None):
         self.id = mid
         self.message = text
         self.entities = entities
         self.edit_date = None
         self.deleted = []
+        self.media = media
+        self.date = date
+        self._reply = reply
+        self._sender = None
 
     async def delete(self, revoke=False):
         self.deleted.append(revoke)
 
     async def get_reply_message(self):
-        return None
+        return self._reply
+
+    async def get_sender(self):
+        return self._sender
 
 
 class FakeTGSender:
@@ -192,7 +199,14 @@ class FakeTGClient:
         self.handlers = {}
         self.sent = []
         self.edits = []
+        self.forwarded = []
         self._id = 5000
+
+    async def forward_messages(self, entity, messages, from_peer=None):
+        self._id += 1
+        chat = getattr(entity, "id", entity)
+        self.forwarded.append((chat, messages, getattr(from_peer, "id", from_peer)))
+        return FakeTGMessage(self._id)
 
     def on(self, event):
         key = (type(event).__name__, getattr(event, "outgoing", None))
@@ -532,6 +546,41 @@ async def run():
                             chat_id=888, is_private=True))
     check("ботам не отвечаем", len(fake.sent) == before)
     storage.disable_autoresponse()
+
+    # ---------------- сохранённые сообщения (/save, /get, /list) ----------------
+    storage.data["saved"] = []
+    friend2 = FakeTGSender(777, username="friend")
+    replied = FakeTGMessage(9001, "важное сообщение", media=object(),
+                            date=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+    replied._sender = friend2
+
+    await on_out(FakeTGEvent(FakeTGMessage(9002, "/save", reply=replied), sender=ub.me,
+                             chat_id=777, is_private=True, peer=friend2))
+    check("/save: переслано в «Избранное»",
+          fake.forwarded and fake.forwarded[-1][0] == "me" and fake.forwarded[-1][1] == 9001)
+    check("/save: запись сохранена",
+          len(storage.saved_list()) == 1 and storage.saved_list()[0]["media"] == 1)
+    check("/save: отчёт с номером", any("Сохранено #1" in m["text"] for m in fake.sent))
+
+    await on_out(FakeTGEvent(FakeTGMessage(9003, "/list"), sender=ub.me,
+                             chat_id=777, is_private=True, peer=friend2))
+    check("/list: показал запись", any("важное сообщение" in m["text"] for m in fake.sent))
+
+    saved_id = storage.saved_list()[0]["saved_id"]
+    await on_out(FakeTGEvent(FakeTGMessage(9004, "/get"), sender=ub.me,
+                             chat_id=777, is_private=True, peer=friend2))
+    check("/get: переслал из «Избранного» в чат",
+          fake.forwarded[-1] == (777, saved_id, "me"), fake.forwarded[-1])
+
+    await on_out(FakeTGEvent(FakeTGMessage(9005, "/get 7"), sender=ub.me,
+                             chat_id=777, is_private=True, peer=friend2))
+    check("/get 7: понятная ошибка", any("Записи №7" in m["text"] for m in fake.sent))
+
+    await on_out(FakeTGEvent(FakeTGMessage(9006, "/save"), sender=ub.me,
+                             chat_id=777, is_private=True, peer=friend2))
+    check("/save без ответа: подсказка", any("ответом" in m["text"] for m in fake.sent))
+    check("/save без ответа: новых записей нет", len(storage.saved_list()) == 1)
+    check("/status: счётчик сохранённого", "Сохранено: 1" in ub.status_line())
 
     # ---------------- бэкап состояния (GitHub Gist) ----------------
     import session_backup as sb

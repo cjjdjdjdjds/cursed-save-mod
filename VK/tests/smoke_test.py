@@ -46,6 +46,7 @@ class FakeVK:
         self.users = {}
         self.deny_for_all = False
         self.by_id = None
+        self.forwarded = []
 
     async def send(self, peer_id, text, **kw):
         self.sent.append((peer_id, text))
@@ -75,6 +76,10 @@ class FakeVK:
 
     async def get_by_id(self, message_ids, peer_id=None):
         return self.by_id
+
+    async def forward(self, target_peer, from_peer, message_ids, message=""):
+        self.forwarded.append((target_peer, from_peer, list(message_ids), message))
+        return 900 + len(self.forwarded)
 
 
 def fresh_storage():
@@ -265,6 +270,56 @@ def main():
     mod = VKMod(reply_vk)
     run(mod.handle(msg("/mute", peer=2_000_000_001, mid=71)))
     check("мут в беседе по ответу", st.is_muted(555))
+
+    print("— /save, /get, /list —")
+    st = fresh_storage()
+    vk = FakeVK()
+    vk.by_id = {
+        "reply_message": {
+            "id": 5001,
+            "peer_id": 777,
+            "from_id": 777,
+            "text": "важное сообщение",
+            "date": 1_700_000_500,
+            "attachments": [{"type": "photo"}, {"type": "photo"}],
+        }
+    }
+    mod = VKMod(vk)
+    run(mod.handle(msg("/save", peer=777, mid=80)))
+    check("/save: переслано в «Избранное»",
+          vk.forwarded and vk.forwarded[-1][0] == OWNER_ID and vk.forwarded[-1][2] == [5001])
+    check("/save: в метке номер записи", "#1" in vk.forwarded[-1][3])
+    check("/save: все вложения учтены",
+          len(st.saved_list()) == 1 and st.saved_list()[0]["media"] == 2)
+    check("/save: отчёт", any("Сохранено #1" in t for _, t in vk.sent))
+
+    run(mod.handle(msg("/list", mid=81)))
+    check("/list: превью и автор", any("важное сообщение" in t and "Иван" in t for _, t in vk.sent))
+
+    vk2 = FakeVK()
+    mod2 = VKMod(vk2)
+    run(mod2.handle(msg("/get", peer=777, mid=82)))
+    check("/get: пересылает из «Избранного» в чат",
+          vk2.forwarded and vk2.forwarded[-1][1] == OWNER_ID and vk2.forwarded[-1][0] == 777)
+    check("/get: именно сохранённая копия",
+          vk2.forwarded[-1][2] == [st.saved_list()[0]["saved_message_id"]])
+
+    run(mod2.handle(msg("/get 5", peer=777, mid=83)))
+    check("/get 5: понятная ошибка", any("Записи №5" in t for _, t in vk2.sent))
+
+    vk3 = FakeVK()
+    mod3 = VKMod(vk3)
+    run(mod3.handle(msg("/save", peer=777, mid=84)))
+    check("/save без ответа: подсказка", any("ответом" in t for _, t in vk3.sent))
+    check("/save без ответа: ничего не сохранено", len(st.saved_list()) == 1)
+
+    vk4 = FakeVK()
+    mod4 = VKMod(vk4)
+    run(mod4.handle(msg("/get 1", peer=777, mid=85)))
+    check("/get 1: по номеру", vk4.forwarded and vk4.forwarded[-1][2] == [900 + 1])
+
+    run(mod4.handle(msg("/status", mid=86)))
+    check("/status: счётчик сохранённого", any("Сохранено: 1" in t for _, t in vk4.sent))
 
     print("— разбор аргументов —")
     c, t, err = parse_spam_args("5 привет мир")

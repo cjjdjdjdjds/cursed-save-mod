@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 
 from check import analyze_file
 from config import BOLD_DELAY, MAX_FILE_SIZE, OWNER_ID, SPAM_DELAY
@@ -201,7 +202,9 @@ class VKMod:
             "bold": self.cmd_bold,
             "autoresponse": self.cmd_autoresponse,
             "status": self.cmd_status,
-            "save": self.cmd_status,
+            "save": self.cmd_save,
+            "get": self.cmd_get,
+            "list": self.cmd_list,
             "help": self.cmd_help,
             "start": self.cmd_help,
             "check": self.cmd_check,
@@ -217,17 +220,18 @@ class VKMod:
             except Exception:  # noqa: BLE001
                 pass
 
-        # В беседе цель можно взять из сообщения, на которое ответили:
-        # команду мы сейчас удалим, поэтому смотрим раньше
-        if not args and msg["peer_id"] >= 2_000_000_000 and name in ("mute", "unmute", "dox"):
+        # Сообщение, на которое ответили, нужно до удаления команды
+        if name in ("save", "mute", "unmute", "dox"):
             try:
                 full = await self.vk.get_by_id(msg["id"], msg["peer_id"])
                 reply = (full or {}).get("reply_message") or {}
-                author = reply.get("from_id") or (reply.get("peer_id") if reply.get("peer_id", 0) > 0 else None)
-                if author:
-                    msg["target_id"] = int(author)
+                if reply:
+                    msg["_reply"] = reply
+                    author = reply.get("from_id")
+                    if author and 0 < int(author) < 2_000_000_000:
+                        msg["target_id"] = int(author)
             except Exception as e:  # noqa: BLE001
-                log.info(f"не смог прочитать ответ для цели: {e}")
+                log.info(f"не смог прочитать сообщение-ответ: {e}")
 
         # команда не должна оставаться в переписке
         await self._delete(msg["id"], for_all=True, peer_id=msg["peer_id"])
@@ -445,6 +449,7 @@ class VKMod:
                 f"ВКЛ — «{ar['text']}», {ar['cooldown_minutes']} мин." if ar["enabled"] else "ВЫКЛ"
             ),
             f"🔇 Замучено: {len(mute_list)}",
+            f"🗂 Сохранено: {len(storage.saved_list())}",
             f"📤 Отправлено: {self.stats['sent']}, ошибок: {self.stats['send_failed']}",
             f"🗑 Удалено: {self.stats['deleted']}, не удалось: {self.stats['delete_failed']}",
         ]
@@ -463,9 +468,111 @@ class VKMod:
             "/autoresponse \"текст\" 5 — автоответ в личках, до 10 080 минут\n"
             "/autoresponse off | status\n"
             "/check — анализ последнего файла в чате или /check https://…\n"
+            "/save — ответом на сообщение: сохранить его (все вложения)\n"
+            "/get — переслать последнюю запись, /get 3 — запись №3\n"
+            "/list — список сохранённого\n"
             "/status — состояние\n\n"
             "Цель для /mute, /unmute, /dox: в диалоге — собеседник, иначе id/ссылка."
         )
+
+    # ---------- сохранённые сообщения ----------
+    def _saved_label(self, number: int, name: str, text: str, media: int) -> str:
+        preview = (text or "").replace("\n", " ").strip()
+        if len(preview) > 80:
+            preview = preview[:80] + "…"
+        author = name or "без автора"
+        tail = f" · вложений: {media}" if media else ""
+        return f"💾 #{number} · {author}: {preview or '—'}{tail}"
+
+    async def cmd_save(self, msg: dict, args: str):
+        reply = msg.get("_reply") or {}
+        if not reply:
+            await self.notify(
+                "⚠️ /save работает ответом: ответь командой на сообщение, которое надо сохранить.\n"
+                "Сохраняются все вложения сообщения (фото, видео, файлы) — /get вернёт их полностью."
+            )
+            return
+
+        from_peer = reply.get("peer_id") or msg["peer_id"]
+        author_id = reply.get("from_id")
+        name = ""
+        if author_id and int(author_id) > 0:
+            name = await self._name(int(author_id))
+        elif author_id:
+            name = "сообщество"
+
+        text = reply.get("text") or ""
+        media = len(reply.get("attachments") or [])
+        number = len(storage.saved_list()) + 1
+        label = self._saved_label(number, name, text, media)
+
+        try:
+            saved_id = await self.vk.forward(OWNER_ID, from_peer, [reply.get("id")], label)
+        except Exception as e:  # noqa: BLE001
+            await self.notify(f"❌ Не смог переслать в «Избранное»: {e}")
+            return
+        if not saved_id:
+            await self.notify("❌ VK не вернул id сохранённой копии")
+            return
+
+        storage.add_saved(
+            {
+                "n": number,
+                "saved_message_id": saved_id,
+                "peer_id": from_peer,
+                "source_id": reply.get("id"),
+                "ts": int(reply.get("date") or 0) or int(time.time()),
+                "from_id": int(author_id) if author_id else 0,
+                "from_name": name,
+                "preview": (text or "").replace("\n", " ")[:120],
+                "media": media,
+            }
+        )
+        await self.notify(
+            f"💾 Сохранено #{number}: {label.split(': ', 1)[-1]}\n"
+            f"Всего записей: {len(storage.saved_list())}. /list — список, /get — последняя, /get {number} — эта."
+        )
+
+    async def cmd_get(self, msg: dict, args: str):
+        raw = (args or "").strip().lower()
+        number = None
+        if raw.isdigit():
+            number = int(raw)
+        elif raw not in ("", "last", "последняя", "последняя "):
+            await self.notify("Формат: /get (последняя) или /get 3 (запись №3). Список — /list")
+            return
+
+        entry = storage.get_saved(number)
+        if not entry:
+            if number is not None:
+                await self.notify(f"⚠️ Записи №{number} нет. Всего: {len(storage.saved_list())}. Список — /list")
+            else:
+                await self.notify("⚠️ Пока ничего не сохранено. Ответь /save на сообщение.")
+            return
+
+        try:
+            await self.vk.forward(msg["peer_id"], OWNER_ID, [entry.get("saved_message_id")])
+            self.stats["sent"] += 1
+        except Exception as e:  # noqa: BLE001
+            self.stats["send_failed"] += 1
+            await self.notify(f"❌ Не смог отправить запись №{entry.get('n')}: {e}")
+
+    async def cmd_list(self, msg: dict, args: str):
+        items = storage.saved_list()
+        if not items:
+            await self.notify("🗂 Сохранённого пока нет. Ответь /save на сообщение.")
+            return
+        lines = [f"🗂 Сохранённые сообщения ({len(items)}):", ""]
+        for i, entry in enumerate(items, 1):
+            preview = (entry.get("preview") or "").replace("\n", " ")
+            if len(preview) > 50:
+                preview = preview[:50] + "…"
+            media = entry.get("media") or 0
+            tail = f" · вложений: {media}" if media else ""
+            author = entry.get("from_name") or "—"
+            lines.append(f"{i}. {fmt_ts(entry.get('ts') or 0)} · {author}: {preview or '—'}{tail}")
+        lines += ["", "Открыть: /get (последняя) · /get 3 · всё пересылается в текущий чат."]
+        await self.notify("\n".join(lines))
 
     async def cmd_check(self, msg: dict, args: str):
         url = None
