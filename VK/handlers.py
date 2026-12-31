@@ -76,8 +76,9 @@ def attachment_url(att: dict):
 
 
 class VKMod:
-    def __init__(self, vk):
+    def __init__(self, vk, on_command=None):
         self.vk = vk
+        self._on_command = on_command
 
     # ---------- служебное ----------
     async def notify(self, text: str):
@@ -183,6 +184,13 @@ class VKMod:
         handler = handlers.get(name)
         if handler is None:
             return False
+
+        log.info(f"команда /{name} peer={msg['peer_id']} args={args[:60]!r}")
+        if self._on_command is not None:
+            try:
+                self._on_command(name, msg)
+            except Exception:  # noqa: BLE001
+                pass
 
         # команда не должна оставаться в переписке
         await self._delete(msg["id"], for_all=True, peer_id=msg["peer_id"])

@@ -1,9 +1,11 @@
 """VK SAVE-мод: User Long Poll + команды от владельца."""
 import asyncio
+import json
 import logging
 import os
 import signal
 import sys
+import time
 
 from aiohttp import web
 
@@ -17,6 +19,22 @@ logging.basicConfig(
 )
 log = logging.getLogger("vk-mod")
 
+DEBUG = os.getenv("VK_DEBUG", "").strip() == "1"
+
+# Живая статистика для /status: по ней видно, доходят ли события и что ломается.
+STATE = {
+    "started": 0.0,
+    "events": 0,
+    "messages": 0,
+    "commands": 0,
+    "last_event": 0.0,
+    "last_command": "",
+    "last_error": "",
+    "lp_restarts": 0,
+    "messages_scope": None,
+    "active_token": "",
+}
+
 QUOTA_HINT = (
     "VK ответил «API quota exceeded» (2222): это исчерпанная квота приложения, "
     "токеном которого ты пользуешься (например Kate Mobile делят тысячи людей), "
@@ -26,7 +44,32 @@ QUOTA_HINT = (
 )
 
 
-async def start_health_server():
+def diag_snapshot() -> dict:
+    """Диагностика без секретов: видно, живёт ли long poll и в чём причина тишины."""
+    now = time.time()
+    return {
+        "uptime_sec": int(now - STATE["started"]) if STATE["started"] else 0,
+        "token": STATE["active_token"],
+        "messages_scope": STATE["messages_scope"],
+        "lp_restarts": STATE["lp_restarts"],
+        "events_total": STATE["events"],
+        "messages_total": STATE["messages"],
+        "commands_total": STATE["commands"],
+        "last_event_age_sec": int(now - STATE["last_event"]) if STATE["last_event"] else None,
+        "last_command": STATE["last_command"],
+        "last_error": STATE["last_error"],
+        "hint": HEALTH_HINT if not STATE["last_event"] else "события доходят",
+    }
+
+
+HEALTH_HINT = (
+    "события ещё не приходили. Проверь: 1) messages_scope=true (иначе у токена нет "
+    "права messages — Маруся/Сферум/Почта его не дают, нужен Kate Mobile/VFeed); "
+    "2) пиши команды с аккаунта VK_OWNER_ID; 3) в логах нет 'failed=2/3'."
+)
+
+
+async def start_health_server(vk: "VK | None" = None):
     """Нужен только если хостинг требует порт (Render Web Service)."""
     port = os.getenv("PORT")
     if not port:
@@ -34,6 +77,12 @@ async def start_health_server():
     app = web.Application()
     app.router.add_get("/", lambda _: web.Response(text="VK save mod is running"))
     app.router.add_get("/healthz", lambda _: web.Response(text="ok"))
+    app.router.add_get(
+        "/status",
+        lambda _: web.json_response(
+            diag_snapshot(), dumps=lambda d: json.dumps(d, ensure_ascii=False, indent=2)
+        ),
+    )
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(port)).start()
@@ -43,6 +92,7 @@ async def start_health_server():
 
 async def sleep_with_backoff(err: Exception, delay: int, stop: asyncio.Event, cap: int = 120) -> int:
     """Ждём и возвращаем следующий размер паузы. Временные ошибки VK не фатальны."""
+    STATE["last_error"] = str(err)
     if getattr(err, "code", None) in QUOTA_CODES:
         log.error(QUOTA_HINT)
     elif is_transient(err):
@@ -85,7 +135,9 @@ async def longpoll_loop(vk: VK, mod: VKMod, stop: asyncio.Event):
             continue
 
         key, ts, url = server["key"], server["ts"], server["server"]
-        log.info(f"Long Poll запущен (ts={ts})")
+        STATE["lp_restarts"] += 1
+        STATE["active_token"] = vk.info()
+        log.info(f"Long Poll запущен (ts={ts}, токен {vk.info()})")
         delay = 5
 
         # 2. Опрашиваем, пока связь не порвётся
@@ -105,16 +157,28 @@ async def longpoll_loop(vk: VK, mod: VKMod, stop: asyncio.Event):
                 break
 
             ts = data.get("ts", ts)
-            for update in data.get("updates", []):
+            updates = data.get("updates", [])
+            if updates:
+                STATE["last_event"] = time.time()
+                STATE["events"] += len(updates)
+            for update in updates:
                 if not isinstance(update, list) or not update:
                     continue
+                if DEBUG:
+                    log.info(f"LP event: {update}")
                 if update[0] != 4:  # только новые сообщения
                     continue
+                STATE["messages"] += 1
                 try:
                     msg = parse_message_event(update)
                 except Exception as e:  # noqa: BLE001
                     log.debug(f"parse: {e}")
                     continue
+                if DEBUG:
+                    log.info(
+                        f"сообщение id={msg['id']} peer={msg['peer_id']} "
+                        f"out={msg['out']} text={msg['text'][:60]!r}"
+                    )
                 try:
                     await mod.handle(msg)
                 except Exception as e:  # noqa: BLE001
@@ -129,8 +193,9 @@ async def main():
         )
         sys.exit(1)
 
-    health = await start_health_server()
     vk = VK(VK_TOKENS)
+    STATE["started"] = time.time()
+    health = await start_health_server(vk)
     if len(VK_TOKENS) > 1:
         log.info(f"Пул токенов: {len(VK_TOKENS)} — при ошибке 2222/5 мод переключится на резервный")
     else:
@@ -157,8 +222,25 @@ async def main():
     else:
         log.info(f"Токен рабочий. Владелец: {me.get('first_name')} {me.get('last_name')} (id{me.get('id', OWNER_ID)})")
 
+    STATE["messages_scope"] = await vk.has_messages_scope()
+    STATE["active_token"] = vk.info()
+    if STATE["messages_scope"] is False:
+        log.error(
+            "У токена НЕТ права messages (account.getAppPermissions). Такой токен не увидит "
+            "личные сообщения и не получит события long poll — команды работать не будут. "
+            "Возьми токен от клиента с правом messages: Kate Mobile, VFeed, Звонки ВКонтакте. "
+            "Маруся, Сферум, VK Почта, VK Admin права messages не дают."
+        )
+    elif STATE["messages_scope"] is True:
+        log.info("Право messages есть — событий long poll будут доходить")
+
     log.info(f"Команды доступны только id{OWNER_ID}")
-    mod = VKMod(vk)
+
+    def on_command(name, msg):
+        STATE["commands"] += 1
+        STATE["last_command"] = f"/{name} peer={msg.get('peer_id')}"
+
+    mod = VKMod(vk, on_command=on_command)
     stop = asyncio.Event()
 
     loop = asyncio.get_running_loop()
@@ -168,11 +250,26 @@ async def main():
         except NotImplementedError:
             pass
 
+    async def watch():
+        """Если событий долго нет — подсказываем в логах, что смотреть."""
+        await asyncio.sleep(300)
+        while not stop.is_set():
+            if not STATE["last_event"]:
+                log.warning(
+                    "За 5 минут не пришло ни одного события long poll. "
+                    f"messages_scope={STATE['messages_scope']}, токен {STATE['active_token']}. "
+                    "Открой /status на сервисе и сверься с чек-листом в README "
+                    "(раздел «Команды не работают»)."
+                )
+            await asyncio.sleep(600)
+
     task = asyncio.create_task(longpoll_loop(vk, mod, stop))
+    watcher = asyncio.create_task(watch())
     await stop.wait()
     log.info("Останавливаюсь…")
     stop.set()
     task.cancel()
+    watcher.cancel()
     await vk.close()
     if health is not None:
         await health.cleanup()

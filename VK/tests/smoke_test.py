@@ -185,6 +185,37 @@ def main():
 
     from check_token import decode_perms  # noqa: E402
 
+    class PermVK(VK):
+        def __init__(self, mask):
+            super().__init__("t")
+            self.mask = mask
+
+        async def permissions(self):
+            return self.mask
+
+    check("messages в правах → True", run(PermVK(4096).has_messages_scope()) is True)
+    check("нет messages → False", run(PermVK(2).has_messages_scope()) is False)
+    check("VK не ответил → None", run(PermVK(-1).has_messages_scope()) is None)
+
+    # колбэк для диагностики (/status)
+    got = []
+    diag_vk = FakeVK()
+    diag_mod = VKMod(diag_vk, on_command=lambda name, m: got.append((name, m["peer_id"])))
+    run(diag_mod.handle(msg("/help", peer=555, mid=99)))
+    check("колбэк команды вызван", got == [("help", 555)])
+
+    # снимок /status
+    main_mod = sys.modules["main"]
+    main_mod.STATE["started"] = 0
+    main_mod.STATE["last_event"] = 0
+    main_mod.STATE["active_token"] = "#2/3 (резервный)"
+    snap = main_mod.diag_snapshot()
+    check("diag: есть hint при тишине", "не приходили" in snap["hint"])
+    check("diag: токен без самого токена", snap["token"] == "#2/3 (резервный)")
+    main_mod.STATE["last_event"] = 1
+    check("diag: события доходят", main_mod.diag_snapshot()["hint"] == "события доходят")
+    main_mod.STATE["last_event"] = 0
+
     check("права: messages+offline", decode_perms(4096 + 65536) == ["messages", "offline"])
     check("права: пустая маска", decode_perms(0) == [])
     check("права: friends+photos", decode_perms(2 + 4) == ["friends", "photos"])
