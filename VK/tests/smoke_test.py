@@ -183,6 +183,12 @@ def main():
     check("один токен — ротации нет", single.rotate() is False and single.token == "only-one")
     check("info для одного", single.info() == "#1/1")
 
+    from check_token import decode_perms  # noqa: E402
+
+    check("права: messages+offline", decode_perms(4096 + 65536) == ["messages", "offline"])
+    check("права: пустая маска", decode_perms(0) == [])
+    check("права: friends+photos", decode_perms(2 + 4) == ["friends", "photos"])
+
     print("— разбор аргументов —")
     c, t, err = parse_spam_args("5 привет мир")
     check("spam ок", (c, t, err) == (5, "привет мир", None))
