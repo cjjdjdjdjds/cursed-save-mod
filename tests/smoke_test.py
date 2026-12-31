@@ -1,8 +1,6 @@
-"""Локальный smoke-тест без сети: гоняет апдейты через Dispatcher с фейковой сессией.
+"""Офлайн-тесты: панель на Bot API + логика сессии (с фейковым Telethon-клиентом).
 
-Запуск:  python tests/smoke_test.py
-Проверяет, что все хендлеры импортируются, фильтры собираются и команды
-отвечают без исключений (доступ, меню, bold, autoresponse, mute, spam-парсинг).
+Сеть и токен не нужны. Запуск:  python tests/smoke_test.py
 """
 import asyncio
 import os
@@ -12,11 +10,14 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Изолируем состояние теста от боевого data.json
+# Изолируем состояние от боевого data.json и не даём подхватить реальные креды
 _TMP = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
 _TMP.close()
 os.environ["DATA_FILE"] = _TMP.name
-os.environ.setdefault("TOKEN", "123456:TEST")
+os.environ["TOKEN"] = "123456:TEST"
+os.environ["API_ID"] = ""
+os.environ["API_HASH"] = ""
+os.environ["SESSION"] = ""
 
 from aiogram import Bot, Dispatcher  # noqa: E402
 from aiogram.client.default import DefaultBotProperties  # noqa: E402
@@ -26,15 +27,16 @@ from aiogram.types import (  # noqa: E402
     Chat,
     Document,
     File,
-    ChatMemberMember,
     Message,
     Update,
     User,
-    UserProfilePhotos,
 )
+from telethon.tl.types import MessageEntityBold  # noqa: E402
 
 from config import OWNER_ID  # noqa: E402
 from handlers import router  # noqa: E402
+from storage import storage  # noqa: E402
+from userbot import Userbot  # noqa: E402
 
 BOT_ID = 999000111
 BOT_USER = User(id=BOT_ID, is_bot=True, first_name="SaveBot", username="save_test_bot")
@@ -43,11 +45,14 @@ TARGET_ID = 5550001
 MSG_ID = [100]
 
 
+# --------------------------------------------------------------------------- #
+#  Фейковая сессия Bot API
+# --------------------------------------------------------------------------- #
 class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
-        self.sent = []      # (chat_id, text)
-        self.answered = []  # тексты ответов бота
+        self.sent = []
+        self.answered = []
         self.deleted = []
 
     async def close(self):
@@ -55,7 +60,6 @@ class FakeSession(BaseSession):
 
     async def stream_content(self, url, headers=None, timeout=30, chunk_size=65536,
                              raise_for_status=True):
-        self.downloaded = getattr(self, "downloaded", 0) + 1
         yield b"MZ\x00\x00 powershell http://evil.example/track password token"
 
     async def make_request(self, bot, method, timeout=None):
@@ -66,11 +70,10 @@ class FakeSession(BaseSession):
             self.sent.append((method.chat_id, method.text))
             self.answered.append(method.text)
             MSG_ID[0] += 1
-            chat_id = method.chat_id
             msg = Message(
                 message_id=MSG_ID[0],
                 date=datetime.now(timezone.utc),
-                chat=Chat(id=chat_id, type=ChatType.PRIVATE),
+                chat=Chat(id=method.chat_id, type=ChatType.PRIVATE),
                 text=method.text,
             )
             return msg.as_(bot)
@@ -86,146 +89,185 @@ class FakeSession(BaseSession):
         if name == "DeleteMessage":
             self.deleted.append((method.chat_id, method.message_id))
             return True
-        if name == "GetChat":
-            raw = str(method.chat_id)
-            uid = int(raw) if raw.lstrip("-").isdigit() else TARGET_ID
-            return Chat(id=uid, type=ChatType.PRIVATE, first_name="Target", username="target_user")
-        if name == "GetUserProfilePhotos":
-            return UserProfilePhotos(total_count=0, photos=[])
         if name == "GetFile":
             return File(file_id=method.file_id, file_unique_id="u1", file_size=64,
                         file_path="documents/test.txt")
-        if name == "GetChatMember":
-            return ChatMemberMember(user=User(id=method.user_id, is_bot=False, first_name="T"))
         return True
 
 
-def make_message(text: str, user_id: int = OWNER_ID, chat_type: str = ChatType.PRIVATE,
-                 reply_to=None, message_id: int = None) -> Message:
+def make_message(text, user_id=OWNER_ID, chat_type=ChatType.PRIVATE, reply_to=None):
     MSG_ID[0] += 1
     chat_id = user_id if chat_type == ChatType.PRIVATE else -1001234567890
     return Message(
-        message_id=message_id or MSG_ID[0],
+        message_id=MSG_ID[0],
         date=datetime.now(timezone.utc),
         chat=Chat(id=chat_id, type=chat_type),
-        from_user=User(id=user_id, is_bot=False, first_name="Owner" if user_id == OWNER_ID else "Stranger",
-                       username="owner" if user_id == OWNER_ID else "stranger"),
+        from_user=User(
+            id=user_id,
+            is_bot=False,
+            first_name="Owner" if user_id == OWNER_ID else "Stranger",
+            username="owner" if user_id == OWNER_ID else "stranger",
+        ),
         text=text,
         reply_to_message=reply_to,
     )
 
 
+# --------------------------------------------------------------------------- #
+#  Фейковый клиент Telethon (для логики сессии)
+# --------------------------------------------------------------------------- #
+class FakeTGMessage:
+    def __init__(self, mid, text="", entities=None):
+        self.id = mid
+        self.message = text
+        self.entities = entities
+        self.edit_date = None
+        self.deleted = []
+
+    async def delete(self, revoke=False):
+        self.deleted.append(revoke)
+
+
+class FakeTGSender:
+    def __init__(self, uid, bot=False, username=None):
+        self.id = uid
+        self.bot = bot
+        self.username = username
+        self.first_name = "User"
+        self.last_name = None
+        self.phone = None
+        self.premium = False
+        self.verified = False
+        self.status = None
+
+
+class FakeTGEvent:
+    def __init__(self, message, sender=None, chat_id=None, is_private=True, out=False):
+        self.message = message
+        self.chat_id = chat_id if chat_id is not None else (sender.id if sender else 1)
+        self.is_private = is_private
+        self.out = out
+        self._sender = sender
+
+    async def get_sender(self):
+        return self._sender
+
+
+class FakeTGClient:
+    def __init__(self):
+        self.handlers = {}
+        self.sent = []
+        self.edits = []
+        self._id = 5000
+
+    def on(self, event):
+        key = (type(event).__name__, getattr(event, "outgoing", None))
+
+        def deco(fn):
+            self.handlers.setdefault(key, []).append(fn)
+            return fn
+
+        return deco
+
+    async def send_message(self, entity, message, formatting_entities=None, reply_to=None,
+                           link_preview=False):
+        self._id += 1
+        self.sent.append(
+            {"chat": getattr(entity, "id", entity), "text": message, "entities": formatting_entities}
+        )
+        msg = FakeTGMessage(self._id, message, formatting_entities)
+        return msg
+
+    async def edit_message(self, msg, text=None, formatting_entities=None, **kwargs):
+        self.edits.append({"id": msg.id, "text": text, "entities": formatting_entities})
+        return msg
+
+    def is_connected(self):
+        return True
+
+    def handler(self, name, outgoing):
+        items = self.handlers.get((name, outgoing), [])
+        assert items, f"нет обработчика {name} outgoing={outgoing}"
+        return items[0]
+
+
+def text_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+# --------------------------------------------------------------------------- #
 async def run():
+    checks = []
+
+    def check(name, cond, extra=""):
+        checks.append((name, bool(cond)))
+        print(("✅" if cond else "❌"), name, extra if not cond else "")
+
+    # ---------------- Часть 1: панель бота ----------------
     bot = Bot(token="123456:TEST", session=FakeSession(),
               default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
 
-    async def send(text, **kwargs):
-        msg = make_message(text, **kwargs)
-        await dp.feed_update(bot, Update(update_id=MSG_ID[0], message=msg))
-        await asyncio.sleep(0)
-        return bot.session
-
-    checks = []
-
     def last():
         return bot.session.sent[-1][1] if bot.session.sent else ""
 
-    def check(name, cond, extra=""):
-        checks.append((name, bool(cond), extra))
-        print(("✅" if cond else "❌"), name, extra if not cond else "")
+    async def send(text, **kwargs):
+        msg = make_message(text, **kwargs)
+        await dp.feed_update(bot, Update(update_id=msg.message_id, message=msg))
+        await asyncio.sleep(0)
+        return msg
 
-    # 1. Владелец: /start
-    s = await send("/start")
-    check("/start отвечает владельцу", "SAVE-мод" in last())
+    await send("/start")
+    check("/start описывает сессию", "подключённое устройство" in last(), last()
 
-    # 2. Посторонний: /start — доступ запрещён
-    s = await send("/start", user_id=STRANGER_ID)
+          )
+
+    await send("/start", user_id=STRANGER_ID)
     check("чужой получает отказ", "Доступ запрещён" in last())
 
-    # 3. /help
-    s = await send("/help")
-    check("/help содержит все команды", all(c in last() for c in ["/mute", "/unmute", "/dox", "/spam", "/autoresponse", "/bold", "/check"]))
+    await send("/help")
+    check("/help содержит команды",
+          all(c in last() for c in ["/login", "/mute", "/unmute", "/dox", "/spam",
+                                    "/autoresponse", "/bold", "/check"]))
 
-    # 4. /bold
-    s = await send("/bold on")
+    # /login без API_ID/API_HASH
+    await send("/login")
+    check("/login просит API-ключи", "my.telegram.org" in last(), last())
+
+    # Команды, требующие сессию
+    for cmd in ["/mute @user", "/unmute @user", "/dox @user", "/spam 3 привет @user"]:
+        await send(cmd)
+        check(f"{cmd.split()[0]} без сессии → просит /login", "не подключён" in last(), last())
+
+    # /bold
+    await send("/bold on")
     check("/bold on", "включён" in last())
-    s = await send("/bold")
-    check("/bold без аргументов переключает", "ВЫКЛ" in last())
-    s = await send("/bold on")
-    check("/bold on (повторно)", "включён" in last())
+    check("состояние bold записано", storage.is_bold())
+    await send("/bold")
+    check("/bold без аргумента переключает", "ВЫКЛ" in last() and not storage.is_bold())
+    await send("/bold status")
+    check("/bold status", "ВЫКЛ" in last())
 
-    # 5. /autoresponse
-    s = await send('/autoresponse "Я занят" 5')
+    # чужой не может включить bold
+    await send("/bold on", user_id=STRANGER_ID)
+    check("чужой не меняет состояние", not storage.is_bold())
+
+    # /autoresponse
+    await send('/autoresponse "Я занят" 5')
     check("/autoresponse set", "включён" in last() and "5" in last())
-    s = await send("/autoresponse status")
+    await send("/autoresponse status")
     check("/autoresponse status", "ВКЛ" in last())
-    s = await send("/autoresponse off")
+    await send("/autoresponse off")
     check("/autoresponse off", "выключен" in last())
 
-    # 6. /mute по @username
-    mark = len(bot.session.sent)
-    s = await send("/mute @target_user")
-    muted_msgs = [txt for _, txt in bot.session.sent[mark:]]
-    check("/mute по username", any("Замучен" in txt for txt in muted_msgs), str(muted_msgs))
-    check("«Помолчи.» отправлено", any("Помолчи." in txt for txt in muted_msgs))
+    # /status
+    await send("/status")
+    check("/status показывает сессию", "Аккаунт не подключён" in last())
 
-    # 7. Замученный пишет в группу — сообщение удаляется, «Помолчи.» только один раз
-    deleted_before = len(bot.session.deleted)
-    before = len(bot.session.sent)
-    await send("привет", user_id=TARGET_ID, chat_type=ChatType.SUPERGROUP)
-    check("сообщение замученного удалено", len(bot.session.deleted) == deleted_before + 1)
-    pomolchi_first = sum("Помолчи." in txt for _, txt in bot.session.sent[before:])
-    before = len(bot.session.sent)
-    await send("и ещё раз", user_id=TARGET_ID, chat_type=ChatType.SUPERGROUP)
-    pomolchi_second = sum("Помолчи." in txt for _, txt in bot.session.sent[before:])
-    check("«Помолчи.» не спамится повторно", pomolchi_first >= 1 and pomolchi_second == 0,
-          f"first={pomolchi_first} second={pomolchi_second}")
-    check("жирный применяется к «Помолчи.»", any("<b>Помолчи.</b>" in txt for _, txt in bot.session.sent))
-
-    # 8. /unmute
-    s = await send("/unmute @target_user")
-    check("/unmute отвечает", "Размучен" in last() or "не замучен" in last())
-
-    # 9. /spam с ошибкой (кол-во > 1000)
-    s = await send("/spam 5000 x")
-    check("/spam валидация", "от 1 до 1000" in last())
-
-    # 10. /spam в лс (немного, чтобы не флудить)
-    s = await send("/spam 3 Привет")
-    check("/spam отправляет", sum("Привет" in t for _, t in s.sent) >= 3)
-
-    # 11. /check без reply
-    s = await send("/check")
+    # /check без файла и с файлом
+    await send("/check")
     check("/check без файла", "Ответь" in last())
-
-    # 12. /dox
-    s = await send("/dox @target_user")
-    check("/dox отчёт в личку", any("Досье" in t for _, t in s.sent))
-
-    # 13. /status
-    s = await send("/status")
-    check("/status", "Статус" in last())
-
-    # 14. Автоответчик в личке
-    await send('/autoresponse "Автоответ" 60')
-    s = await send("привет бот", user_id=STRANGER_ID)
-    check("автоответ в личке", any("Автоответ" in t for _, t in s.sent))
-
-    # 15. Кулдаун автоответчика: второе сообщение в пределах кулдоуна — без ответа
-    before = len(bot.session.sent)
-    await send("ещё одно", user_id=STRANGER_ID)
-    check("кулдаун автоответчика работает",
-          not any("Автоответ" in txt for _, txt in bot.session.sent[before:]))
-
-    # 16. Чужой не может включить bold
-    await send("/bold off")
-    await send("/bold on", user_id=STRANGER_ID)
-    s = await send("/bold status")
-    check("чужой не меняет состояние", "ВЫКЛ" in last(), last())
-
-    # 17. /check по файлу-ответу
     file_msg = Message(
         message_id=MSG_ID[0] + 1,
         date=datetime.now(timezone.utc),
@@ -236,10 +278,81 @@ async def run():
     cmd = make_message("/check", reply_to=file_msg)
     await dp.feed_update(bot, Update(update_id=cmd.message_id, message=cmd))
     await asyncio.sleep(0.05)
-    check("/check анализирует файл и даёт вердикт",
-          any("Анализ файла" in txt and ("ОПАСНО" in txt or "ПОДОЗРИТЕЛЬНО" in txt)
-              for txt in bot.session.answered),
-          str(bot.session.answered[-1:]))
+    check("/check анализирует файл",
+          any("Анализ файла" in t and "ОПАСНО" in t for t in bot.session.answered))
+
+    # Обычный текст владельца без активного /login не должен ничего ломать
+    before = len(bot.session.sent)
+    await send("просто сообщение")
+    check("текст вне логина игнорируется", len(bot.session.sent) == before)
+
+    # ---------------- Часть 2: логика сессии ----------------
+    ub = Userbot()
+    fake = FakeTGClient()
+    ub.client = fake
+    ub.me = FakeTGSender(OWNER_ID, username="owner")
+    ub._register_handlers()
+
+    on_out = fake.handler("NewMessage", True)
+    on_in = fake.handler("NewMessage", False)
+
+    # --- жирный для МОИХ сообщений ---
+    storage.set_bold(True)
+    msg = FakeTGMessage(777, "привет всем")
+    await on_out(FakeTGEvent(msg, sender=ub.me, out=True))
+    check("bold правит моё сообщение",
+          bool(fake.edits) and fake.edits[-1]["text"] == "привет всем")
+    ent = fake.edits[-1]["entities"][0] if fake.edits else None
+    check("bold покрывает весь текст (UTF-16)",
+          isinstance(ent, MessageEntityBold) and ent.length == text_len("привет всем"))
+
+    edits_before = len(fake.edits)
+    await on_out(FakeTGEvent(FakeTGMessage(778, "уже жирный",
+                                           [MessageEntityBold(0, text_len("уже жирный"))]),
+                             sender=ub.me, out=True))
+    check("уже жирное не трогаем", len(fake.edits) == edits_before)
+
+    await on_out(FakeTGEvent(FakeTGMessage(779, "/start"), sender=ub.me, out=True))
+    check("команды не жирним", len(fake.edits) == edits_before)
+
+    storage.set_bold(False)
+    await on_out(FakeTGEvent(FakeTGMessage(780, "без жира"), sender=ub.me, out=True))
+    check("bold off — правок нет", len(fake.edits) == edits_before)
+
+    # --- мьют ---
+    storage.mute_user(TARGET_ID, "target")
+    victim = FakeTGSender(TARGET_ID, username="target")
+    incoming = FakeTGMessage(900, "эй")
+    await on_in(FakeTGEvent(incoming, sender=victim, chat_id=TARGET_ID, is_private=True))
+    check("сообщение замученного удалено у обоих", incoming.deleted == [True])
+    check("«Помолчи.» отправлено", any("Помолчи." in m["text"] for m in fake.sent))
+
+    pomolchi = sum("Помолчи." in m["text"] for m in fake.sent)
+    second = FakeTGMessage(901, "и ещё")
+    await on_in(FakeTGEvent(second, sender=victim, chat_id=TARGET_ID, is_private=True))
+    check("«Помолчи.» не повторяется", sum("Помолчи." in m["text"] for m in fake.sent) == pomolchi)
+    check("второе сообщение тоже удалено", second.deleted == [True])
+
+    storage.unmute_user(TARGET_ID)
+
+    # --- автоответчик ---
+    storage.set_autoresponse("Я занят", 30)
+    friend = FakeTGSender(777777, username="friend")
+    before = len(fake.sent)
+    await on_in(FakeTGEvent(FakeTGMessage(910, "привет"), sender=friend,
+                            chat_id=777777, is_private=True))
+    check("автоответ отправлен", any(m["text"] == "Я занят" for m in fake.sent[before:]))
+    before = len(fake.sent)
+    await on_in(FakeTGEvent(FakeTGMessage(911, "ну?"), sender=friend,
+                            chat_id=777777, is_private=True))
+    check("кулдаун автоответа", not any(m["text"] == "Я занят" for m in fake.sent[before:]))
+
+    # боты и группы не получают автоответ
+    before = len(fake.sent)
+    await on_in(FakeTGEvent(FakeTGMessage(912, "бип"), sender=FakeTGSender(888, bot=True),
+                            chat_id=888, is_private=True))
+    check("ботам не отвечаем", len(fake.sent) == before)
+    storage.disable_autoresponse()
 
     await bot.session.close()
 
@@ -250,5 +363,6 @@ async def run():
 
 if __name__ == "__main__":
     code = asyncio.run(run())
-    os.unlink(_TMP.name) if os.path.exists(_TMP.name) else None
+    if os.path.exists(_TMP.name):
+        os.unlink(_TMP.name)
     sys.exit(code)

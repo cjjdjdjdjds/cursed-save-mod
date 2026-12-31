@@ -7,8 +7,10 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
-from config import OWNER_ID, TOKEN
+from config import API_HASH, API_ID, OWNER_ID, SESSION, TOKEN
 from handlers import router
+from storage import storage
+from userbot import userbot
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,6 +73,20 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
 
+    # --- сессия аккаунта ---
+    session = SESSION or storage.get_session()
+    if not (API_ID and API_HASH):
+        log.warning("API_ID/API_HASH не заданы — аккаунт подключить нельзя (см. my.telegram.org)")
+    elif session:
+        if await userbot.start(session):
+            if SESSION and not storage.get_session():
+                storage.set_session(SESSION)
+            log.info(f"Аккаунт: {userbot.username}")
+        else:
+            log.warning("Сессия не подключилась (отозвана?). Авторизуйся заново: /login в боте")
+    else:
+        log.warning("Сессии нет. Подключи аккаунт командой /login в боте")
+
     # Проверяем токен до запуска цикла, чтобы не крутить ретраи на мусорном токене
     try:
         await bot.get_me()
@@ -95,6 +111,7 @@ async def main() -> None:
         else:
             delay = 3
 
+    await userbot.stop()
     if health is not None:
         await health.cleanup()
     await bot.session.close()

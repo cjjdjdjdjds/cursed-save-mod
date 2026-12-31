@@ -1,0 +1,447 @@
+"""Работа от имени аккаунта владельца (MTProto-сессия, Telethon).
+
+Бот-панель нужна только для команд. Всё, что касается сообщений — удаление,
+отправка, чтение, жирный шрифт — делает этот модуль, потому что он авторизован
+как сам аккаунт (в Telegram это выглядит как «подключённое устройство»).
+"""
+import asyncio
+import html
+import logging
+from datetime import datetime, timezone
+
+from telethon import TelegramClient, events, functions
+from telethon.errors import (
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    SessionPasswordNeededError,
+)
+from telethon.sessions import StringSession
+from telethon.tl.types import (
+    MessageEntityBold,
+    User,
+    UserStatusLastMonth,
+    UserStatusLastWeek,
+    UserStatusOffline,
+    UserStatusOnline,
+    UserStatusRecently,
+)
+
+from config import API_HASH, API_ID, SPAM_DELAY
+from storage import storage
+
+log = logging.getLogger("save-mod.userbot")
+
+DEVICE = dict(
+    device_model="SAVE Mod",
+    system_version="Linux",
+    app_version="1.0",
+    lang_code="ru",
+)
+
+
+def bold_entities(text: str):
+    """Жирный на всё сообщение. Длина считается в UTF-16, как в Telegram."""
+    length = len(text.encode("utf-16-le")) // 2
+    if length <= 0:
+        return None
+    return [MessageEntityBold(offset=0, length=length)]
+
+
+def is_fully_bold(message) -> bool:
+    entities = getattr(message, "entities", None) or []
+    if not entities or not message.message:
+        return False
+    first = entities[0]
+    length = len(message.message.encode("utf-16-le")) // 2
+    return (
+        isinstance(first, MessageEntityBold)
+        and first.offset == 0
+        and first.length >= length
+    )
+
+
+def human_status(user) -> str:
+    status = getattr(user, "status", None)
+    if status is None:
+        return "—"
+    if isinstance(status, UserStatusOnline):
+        return "в сети"
+    if isinstance(status, UserStatusRecently):
+        return "недавно"
+    if isinstance(status, UserStatusLastWeek):
+        return "на этой неделе"
+    if isinstance(status, UserStatusLastMonth):
+        return "в этом месяце"
+    if isinstance(status, UserStatusOffline):
+        try:
+            when = datetime.fromtimestamp(status.was_online, tz=timezone.utc)
+            return "был(а) " + when.strftime("%d.%m.%Y %H:%M UTC")
+        except Exception:
+            return "офлайн"
+    return "скрыт"
+
+
+def _need_credentials() -> bool:
+    return not (API_ID and API_HASH)
+
+
+class Userbot:
+    def __init__(self):
+        self.client: TelegramClient | None = None
+        self.me = None
+        self._handlers_client = None
+        self._skip_ids: set[int] = set()
+
+    # ---------- состояние ----------
+    @property
+    def ready(self) -> bool:
+        return bool(self.client and self.me and self.client.is_connected())
+
+    @property
+    def username(self) -> str:
+        if self.me is None:
+            return "—"
+        return f"@{self.me.username}" if self.me.username else f"id{self.me.id}"
+
+    # ---------- жизненный цикл ----------
+    async def start(self, session_string: str = "") -> bool:
+        """Подключает уже авторизованную сессию. Возвращает True при успехе."""
+        if _need_credentials():
+            log.warning("API_ID/API_HASH не заданы — сессия не запущена")
+            return False
+        session_string = session_string or storage.get_session()
+        if not session_string:
+            return False
+        if self.ready:
+            return True
+
+        client = TelegramClient(StringSession(session_string), API_ID, API_HASH, **DEVICE)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                log.warning("Сессия не авторизована (отозвана или битая)")
+                await client.disconnect()
+                return False
+            self.me = await client.get_me()
+        except Exception as e:  # noqa: BLE001
+            log.error(f"Не удалось подключить сессию: {e}")
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+        self.client = client
+        if self._handlers_client is not client:
+            self._register_handlers()
+            self._handlers_client = client
+        log.info(f"Аккаунт подключён: {self.username} (id={self.me.id})")
+        return True
+
+    async def adopt(self, client: TelegramClient) -> bool:
+        """Принимает уже авторизованный клиент после мастер-логина (без второго коннекта)."""
+        try:
+            self.me = await client.get_me()
+        except Exception as e:  # noqa: BLE001
+            log.error(f"adopt: не удалось получить себя: {e}")
+            return False
+        self.client = client
+        if self._handlers_client is not client:
+            self._register_handlers()
+            self._handlers_client = client
+        log.info(f"Аккаунт подключён через /login: {self.username}")
+        return True
+
+    async def stop(self):
+        if self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+        self.client = None
+        self.me = None
+        self._handlers_client = None
+        self._skip_ids.clear()
+
+    async def send_as_me(self, chat, text: str, bold: bool | None = None,
+                         reply_to=None, link_preview: bool = False):
+        """Отправляет сообщение от имени владельца. bold=None → берём флаг /bold."""
+        if not self.ready:
+            raise RuntimeError("Аккаунт не подключён")
+        use_bold = storage.is_bold() if bold is None else bold
+        msg = await self.client.send_message(
+            chat,
+            text,
+            formatting_entities=bold_entities(text) if use_bold else None,
+            reply_to=reply_to,
+            link_preview=link_preview,
+        )
+        if msg is not None:
+            self._skip_ids.add(msg.id)
+        return msg
+
+    # ---------- обработчики ----------
+    def _register_handlers(self):
+        client = self.client
+
+        @client.on(events.NewMessage(outgoing=True))
+        async def _bold_outgoing(event):
+            """Делает жирными МОИ сообщения: правит уже отправленное на месте."""
+            if not storage.is_bold():
+                return
+            msg = event.message
+            if msg is None or msg.edit_date:
+                return
+            if msg.id in self._skip_ids:  # наши же рассылки уже жирные
+                return
+            text = msg.message or ""
+            if not text.strip() or text.startswith("/"):
+                return
+            if is_fully_bold(msg):
+                return
+            # Сохраняем ссылки/упоминания/код, просто добавляя жирный на всё сообщение
+            extra = [e for e in (msg.entities or []) if not isinstance(e, MessageEntityBold)]
+            entities = (bold_entities(text) or []) + extra
+            try:
+                await client.edit_message(
+                    msg, text=text, formatting_entities=entities
+                )
+            except FloodWaitError as e:
+                log.warning(f"Жирный шрифт: flood wait {e.seconds}s")
+            except Exception as e:  # noqa: BLE001
+                log.debug(f"Не удалось сделать жирным сообщение {msg.id}: {e}")
+
+        @client.on(events.NewMessage(incoming=True))
+        async def _on_incoming(event):
+            msg = event.message
+            if msg is None:
+                return
+            sender = await event.get_sender()
+            # Каналы и анонимные админы приходят как Channel (у них title) — пропускаем
+            if sender is None or getattr(sender, "title", None):
+                return
+            if getattr(sender, "bot", False):
+                return
+            sender_id = getattr(sender, "id", None)
+            if sender_id is None:
+                return
+
+            # 1) Мьют: удаляем новое сообщение у обоих собеседников
+            if storage.is_muted(sender_id):
+                try:
+                    await msg.delete(revoke=True)
+                except Exception as e:  # noqa: BLE001
+                    log.debug(f"Не удалось удалить сообщение {sender_id}: {e}")
+                if not storage.has_said(sender_id):
+                    try:
+                        reply_to = None
+                        await self.send_as_me(event.chat_id, "Помолчи.", reply_to=reply_to)
+                        storage.mark_said(sender_id)
+                    except Exception as e:  # noqa: BLE001
+                        log.debug(f"Не удалось отправить «Помолчи.»: {e}")
+                return
+
+            # 2) Автоответчик: только личные чаты
+            if event.is_private and not event.out:
+                if storage.should_autorespond(event.chat_id):
+                    ar = storage.get_autoresponse()
+                    if ar["enabled"] and ar["text"]:
+                        try:
+                            await self.send_as_me(
+                                event.chat_id, ar["text"], reply_to=msg.id
+                            )
+                            storage.mark_autoresponded(event.chat_id)
+                        except Exception as e:  # noqa: BLE001
+                            log.debug(f"Автоответ не отправлен: {e}")
+
+    # ---------- действия ----------
+    async def resolve(self, target: str | int):
+        """Находит пользователя по @username / id / ссылке t.me."""
+        if not self.ready:
+            raise RuntimeError("Аккаунт не подключён")
+        raw = str(target).strip()
+        if raw.startswith("https://t.me/") or raw.startswith("t.me/"):
+            raw = raw.split("/")[-1]
+        if raw.startswith("@"):
+            raw = raw[1:]
+        if raw.isdigit():
+            return await self.client.get_entity(int(raw))
+        return await self.client.get_entity(raw)
+
+    async def dox(self, target) -> str:
+        """Досье на пользователя: чем богаче данные, тем лучше."""
+        client = self.client
+        entity = target if isinstance(target, User) else await self.resolve(target)
+        uid = entity.id
+
+        full = None
+        try:
+            full = await client(functions.users.GetFullUserRequest(id=entity))
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"GetFullUser: {e}")
+
+        about = ""
+        common_count = 0
+        birthday = ""
+        if full is not None:
+            about = getattr(full.full_user, "about", "") or ""
+            common_count = getattr(full.full_user, "common_chats_count", 0) or 0
+            birth = getattr(full.full_user, "birthday", None)
+            if birth is not None:
+                birthday = f"{getattr(birth, 'day', '?')}.{getattr(birth, 'month', '?')}"
+                if getattr(birth, "year", None):
+                    birthday += f".{birth.year}"
+
+        photos_count = 0
+        try:
+            photos = await client(
+                functions.photos.GetUserPhotosRequest(
+                    user_id=entity, offset=0, max_id=0, limit=0
+                )
+            )
+            photos_count = getattr(photos, "count", 0) or 0
+        except Exception:  # noqa: BLE001
+            pass
+
+        common_chats = []
+        try:
+            common = await client(
+                functions.messages.GetCommonChatsRequest(user_id=entity, max_id=0, limit=20)
+            )
+            for chat in getattr(common, "chats", [])[:20]:
+                title = getattr(chat, "title", None) or getattr(chat, "username", None) or "чат"
+                common_chats.append(str(title))
+        except Exception:  # noqa: BLE001
+            pass
+
+        def yes(flag) -> str:
+            return "Да" if flag else "Нет"
+
+        username = f"@{entity.username}" if getattr(entity, "username", None) else "—"
+        name = " ".join(
+            x for x in [getattr(entity, "first_name", "") or "", getattr(entity, "last_name", "") or ""] if x
+        ) or "—"
+
+        lines = [
+            "🕵️ <b>Досье (через сессию аккаунта)</b>",
+            "",
+            f"🆔 ID: <code>{uid}</code>",
+            f"👤 Имя: {html.escape(name)}",
+            f"🔗 Username: {html.escape(username)}",
+            f"📞 Телефон: <code>{html.escape(getattr(entity, 'phone', None) or '—')}</code>",
+            f"💎 Premium: {yes(getattr(entity, 'premium', False))}",
+            f"☑️ Verified: {yes(getattr(entity, 'verified', False))}",
+            f"🤖 Бот: {yes(getattr(entity, 'bot', False))}",
+            f"🕓 Последняя активность: {human_status(entity)}",
+            f"📝 Bio: {html.escape(about or '—')}",
+            f"🎂 День рождения: {html.escape(birthday or '—')}",
+            f"📷 Фото профиля: {photos_count}",
+            f"👥 Общих чатов: {common_count}",
+        ]
+        if getattr(entity, "restriction_reason", None):
+            lines.append("🚫 Ограничения: есть")
+        if common_chats:
+            lines.append("")
+            lines.append("🤝 <b>Общие чаты:</b>")
+            for title in common_chats[:15]:
+                lines.append(f"• {html.escape(title)}")
+        lines += [
+            "",
+            "<i>Всё это доступно только потому, что мод работает от твоего аккаунта. "
+            "Публичный Bot API такого не умеет.</i>",
+        ]
+        return "\n".join(lines)
+
+    async def spam(self, chat, text: str, count: int, progress=None) -> tuple[int, int]:
+        """Шлёт count сообщений от имени владельца. Возвращает (sent, failed)."""
+        sent = failed = 0
+        for i in range(count):
+            try:
+                await self.send_as_me(chat, text)
+                sent += 1
+            except FloodWaitError as e:
+                log.warning(f"Флуд-лимит: ждём {e.seconds} с")
+                await asyncio.sleep(e.seconds + 1)
+                try:
+                    await self.send_as_me(chat, text)
+                    sent += 1
+                except Exception:  # noqa: BLE001
+                    failed += 1
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                log.debug(f"Спам: {e}")
+            if i < count - 1:
+                await asyncio.sleep(SPAM_DELAY)
+            if progress and (i + 1) % 100 == 0:
+                try:
+                    await progress(i + 1, sent, failed)
+                except Exception:  # noqa: BLE001
+                    pass
+        return sent, failed
+
+
+userbot = Userbot()
+
+
+# ---------- авторизация (мастер /login в боте) ----------
+class LoginSession:
+    """Одноразовый клиент на время ввода номера/кода/пароля."""
+
+    def __init__(self):
+        self.client: TelegramClient | None = None
+        self.phone: str = ""
+        self.stage: str = ""  # phone | code | password
+
+    async def send_code(self, phone: str):
+        if _need_credentials():
+            raise RuntimeError("API_ID/API_HASH не заданы")
+        self.client = TelegramClient(StringSession(), API_ID, API_HASH, **DEVICE)
+        await self.client.connect()
+        await self.client.send_code_request(phone)
+        self.phone = phone
+        self.stage = "code"
+
+    async def submit_code(self, code: str) -> str:
+        """Возвращает: 'ok' | 'password' | 'invalid' | 'expired'."""
+        try:
+            await self.client.sign_in(phone=self.phone, code=code)
+            return "ok"
+        except SessionPasswordNeededError:
+            self.stage = "password"
+            return "password"
+        except PhoneCodeInvalidError:
+            return "invalid"
+        except PhoneCodeExpiredError:
+            return "expired"
+
+    async def submit_password(self, password: str) -> str:
+        """Возвращает: 'ok' | 'invalid'."""
+        try:
+            await self.client.sign_in(password=password)
+            return "ok"
+        except PasswordHashInvalidError:
+            return "invalid"
+
+    def take_client(self) -> TelegramClient:
+        """Забирает клиента под userbot, чтобы не закрывать его в close()."""
+        client = self.client
+        self.client = None
+        self.stage = ""
+        self.phone = ""
+        return client
+
+    @staticmethod
+    def dump_session_for(client: TelegramClient) -> str:
+        return StringSession.save(client.session)
+
+    async def close(self):
+        if self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+        self.client = None
+        self.stage = ""
+        self.phone = ""
