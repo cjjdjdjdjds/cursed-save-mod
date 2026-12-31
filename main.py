@@ -1,0 +1,103 @@
+import asyncio
+import logging
+import os
+import sys
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+
+from config import OWNER_ID, TOKEN
+from handlers import router
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("save-mod")
+
+
+async def start_health_server():
+    """Необязательный HTTP-сервер для облаков, которые требуют порт (Render Web Service).
+
+    Включается только если задан PORT. Для worker-деплоя порт не нужен.
+    """
+    port = os.getenv("PORT")
+    if not port:
+        return None
+    try:
+        from aiohttp import web
+    except ImportError:  # aiohttp идёт вместе с aiogram, но на всякий случай
+        log.warning("PORT задан, но aiohttp недоступен — health-сервер не запущен")
+        return None
+
+    app = web.Application()
+    app.router.add_get("/", lambda _: web.Response(text="SAVE mod is running"))
+    app.router.add_get("/healthz", lambda _: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(port))
+    await site.start()
+    log.info(f"Health-сервер слушает 0.0.0.0:{port} (/healthz)")
+    return runner
+
+
+async def run_polling(bot: Bot, dp: Dispatcher) -> None:
+    # Убираем webhook (иначе polling падает с конфликтом)
+    try:
+        await bot.delete_webhook(drop_pending_updates=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"delete_webhook: {e}")
+
+    me = await bot.get_me()
+    log.info(f"Бот на связи: @{me.username} (id={me.id}). Владелец: {OWNER_ID}")
+
+    await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
+
+
+async def main() -> None:
+    if not TOKEN:
+        log.error(
+            "TOKEN не задан. Создай бота у @BotFather и задай переменную окружения TOKEN "
+            "(локально можно через .env, в облаке — в Environment Variables)."
+        )
+        sys.exit(1)
+
+    bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    # Проверяем токен до запуска цикла, чтобы не крутить ретраи на мусорном токене
+    try:
+        await bot.get_me()
+    except Exception as e:  # noqa: BLE001
+        log.error(f"Токен не принят Telegram: {e}")
+        await bot.session.close()
+        sys.exit(1)
+
+    health = await start_health_server()
+
+    delay = 3
+    while True:
+        try:
+            await run_polling(bot, dp)
+            break  # polling завершился штатно (stop)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.error(f"Polling упал: {e}. Перезапуск через {delay} с...")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+        else:
+            delay = 3
+
+    if health is not None:
+        await health.cleanup()
+    await bot.session.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Остановлено.")
