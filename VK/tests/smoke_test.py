@@ -271,6 +271,40 @@ def main():
     run(mod.handle(msg("/mute", peer=2_000_000_001, mid=71)))
     check("мут в беседе по ответу", st.is_muted(555))
 
+    # как мод достаёт сообщение, на которое ответили (глобальные id vs cmids)
+    class StrategyVK(VK):
+        def __init__(self, results):
+            super().__init__("t")
+            self.results = list(results)
+            self.calls = []
+
+        async def call(self, method, **params):
+            self.calls.append((method, params))
+            if method == "messages.getById":
+                res = self.results.pop(0)
+                if isinstance(res, Exception):
+                    raise res
+                return res
+            if method == "messages.getHistory":
+                return self.results.pop(0)
+            return None
+
+    sv = StrategyVK([{"items": [{"id": 5, "reply_message": {"id": 9}}]}])
+    item = run(sv.get_by_id(5, 777))
+    check("getById: сначала без peer_id", sv.calls[0][1].get("peer_id") is None)
+    check("getById: нашёл reply_message", (item or {}).get("reply_message", {}).get("id") == 9)
+
+    sv2 = StrategyVK([VKError(100, "bad id"), {"items": [{"id": 5, "reply_message": {"id": 9}}]}])
+    item2 = run(sv2.get_by_id(5, 777))
+    check("getById: фолбэк с peer_id", sv2.calls[1][1].get("peer_id") == 777 and item2 is not None)
+
+    sv3 = StrategyVK([{"items": []}, {"items": []}, {"items": [{"id": 5, "reply_message": {"id": 9}}]}])
+    item3 = run(sv3.get_by_id(5, 777))
+    check("getById: фолбэк в историю", sv3.calls[-1][0] == "messages.getHistory" and item3 is not None)
+
+    sv4 = StrategyVK([{"items": []}, {"items": []}, {"items": []}])
+    check("getById: ничего не нашлось → None", run(sv4.get_by_id(5, 777)) is None)
+
     print("— /save, /get, /list —")
     st = fresh_storage()
     vk = FakeVK()
@@ -310,8 +344,15 @@ def main():
     vk3 = FakeVK()
     mod3 = VKMod(vk3)
     run(mod3.handle(msg("/save", peer=777, mid=84)))
-    check("/save без ответа: подсказка", any("ответом" in t for _, t in vk3.sent))
+    check("/save без ответа: не смог прочитать", any("Не смог прочитать" in t for _, t in vk3.sent))
     check("/save без ответа: ничего не сохранено", len(st.saved_list()) == 1)
+
+    vk3b = FakeVK()
+    vk3b.by_id = {"id": 84, "text": "/save", "peer_id": 777}  # сообщение есть, но это не ответ
+    mod3b = VKMod(vk3b)
+    run(mod3b.handle(msg("/save", peer=777, mid=86)))
+    check("/save: сообщение не является ответом",
+          any("не является ответом" in t for _, t in vk3b.sent))
 
     vk4 = FakeVK()
     mod4 = VKMod(vk4)

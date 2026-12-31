@@ -209,12 +209,45 @@ class VK:
         return (resp or {}).get("items", [])
 
     async def get_by_id(self, message_ids, peer_id: int | None = None):
-        params = {"message_ids": ",".join(str(i) for i in message_ids)}
+        """Сообщение по id вместе с полем reply_message (нужно /save и /mute).
+
+        Важно: если передать peer_id, VK трактует message_ids как cmids (локальные
+        id диалога), а long poll отдаёт глобальные id — поэтому сначала спрашиваем
+        без peer_id, потом с ним, и только в конце ищем в истории чата.
+        """
+        if isinstance(message_ids, (list, tuple)):
+            ids = [int(i) for i in message_ids]
+        else:
+            ids = [int(message_ids)]
+        joined = ",".join(str(i) for i in ids)
+
+        try:
+            resp = await self.call("messages.getById", message_ids=joined)
+            items = (resp or {}).get("items") or []
+            if items:
+                return items[0]
+        except VKError as e:
+            log.debug(f"getById(глобальный id): {e}")
+
         if peer_id:
-            params["peer_id"] = peer_id
-        resp = await self.call("messages.getById", **params)
-        items = (resp or {}).get("items", [])
-        return items[0] if items else None
+            try:
+                resp = await self.call(
+                    "messages.getById", message_ids=joined, peer_id=int(peer_id)
+                )
+                items = (resp or {}).get("items") or []
+                if items:
+                    return items[0]
+            except VKError as e:
+                log.debug(f"getById(peer_id): {e}")
+
+            # история чата: в объектах сообщений reply_message всегда есть
+            try:
+                for item in await self.history(int(peer_id), count=50):
+                    if item.get("id") in ids:
+                        return item
+            except Exception as e:  # noqa: BLE001
+                log.debug(f"история для поиска сообщения: {e}")
+        return None
 
     # ---------- пользователи ----------
     async def users_get(self, user_ids, fields: str = ""):

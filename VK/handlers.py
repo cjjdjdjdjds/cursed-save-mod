@@ -224,6 +224,7 @@ class VKMod:
         if name in ("save", "mute", "unmute", "dox"):
             try:
                 full = await self.vk.get_by_id(msg["id"], msg["peer_id"])
+                msg["_full"] = full
                 reply = (full or {}).get("reply_message") or {}
                 if reply:
                     msg["_reply"] = reply
@@ -487,10 +488,17 @@ class VKMod:
     async def cmd_save(self, msg: dict, args: str):
         reply = msg.get("_reply") or {}
         if not reply:
-            await self.notify(
-                "⚠️ /save работает ответом: ответь командой на сообщение, которое надо сохранить.\n"
-                "Сохраняются все вложения сообщения (фото, видео, файлы) — /get вернёт их полностью."
-            )
+            if msg.get("_full") is None:
+                await self.notify(
+                    "⚠️ Не смог прочитать сообщение, на которое ты ответил — VK не отдал его.\n"
+                    "Попробуй ещё раз сразу после ответа, или перешли сообщение в «Избранное» вручную."
+                )
+            else:
+                await self.notify(
+                    "⚠️ Это сообщение не является ответом. /save нужно писать **ответом** на то, "
+                    "что сохраняем: зажми сообщение → «Ответить» → /save.\n"
+                    "Все вложения (фото, видео, файлы) сохраняются целиком."
+                )
             return
 
         from_peer = reply.get("peer_id") or msg["peer_id"]
