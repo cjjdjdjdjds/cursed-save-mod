@@ -21,7 +21,7 @@ jobs:
           pip install -r requirements.txt pyflakes
 
       - name: Lint
-        run: python -m pyflakes main.py config.py storage.py utils.py check.py handlers.py tests/smoke_test.py
+        run: python -m pyflakes main.py config.py storage.py session_backup.py utils.py check.py handlers.py tests/smoke_test.py
 
       - name: Smoke test (без сети)
         env:

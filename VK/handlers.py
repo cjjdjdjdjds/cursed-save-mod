@@ -1,5 +1,6 @@
 """Команды и логика мода. Работает только для владельца (VK_OWNER_ID)."""
 import asyncio
+import html
 import logging
 import os
 import re
@@ -75,10 +76,20 @@ def attachment_url(att: dict):
     return None, ""
 
 
+def plain_text(text: str) -> str:
+    """Убираем HTML-сущности (&quot;, &amp; …) — VK не парсит разметку, их видно как текст."""
+    if not text:
+        return ""
+    return html.unescape(str(text))
+
+
 class VKMod:
     def __init__(self, vk, on_command=None):
         self.vk = vk
         self._on_command = on_command
+        # id сообщений, которые отправил сам мод (автоответ): их не жирним
+        self._own_sent: set = set()
+        self.stats = {"sent": 0, "send_failed": 0, "deleted": 0, "delete_failed": 0}
 
     # ---------- служебное ----------
     async def notify(self, text: str):
@@ -89,19 +100,26 @@ class VKMod:
             except Exception as e:  # noqa: BLE001
                 log.warning(f"notify: {e}")
 
-    async def _delete(self, message_id: int, for_all: bool = False, peer_id: int | None = None):
+    async def _delete(self, message_id: int, for_all: bool = False, peer_id: int | None = None) -> bool:
         try:
             await self.vk.delete([message_id], for_all=for_all, peer_id=peer_id)
+            self.stats["deleted"] += 1
+            return True
         except Exception as e:  # noqa: BLE001
-            log.debug(f"delete {message_id}: {e}")
+            self.stats["delete_failed"] += 1
+            log.warning(f"удаление сообщения {message_id} не удалось: {e}")
+            return False
 
     async def _delete_incoming(self, message_id: int, peer_id: int):
         """Пробуем удалить у всех (сработает, если ты админ беседы),
         иначе — хотя бы у себя."""
         try:
             await self.vk.delete([message_id], for_all=True, peer_id=peer_id)
-        except Exception:
-            await self._delete(message_id, peer_id=peer_id)
+            self.stats["deleted"] += 1
+            return
+        except Exception as e:  # noqa: BLE001
+            log.info(f"«у всех» не вышло ({e}), скрываю сообщение {message_id} у себя")
+        await self._delete(message_id, peer_id=peer_id)
 
     # ---------- роутинг ----------
     async def handle(self, msg: dict):
@@ -120,6 +138,9 @@ class VKMod:
 
     # ---------- жирный ----------
     async def maybe_bold(self, msg: dict):
+        if msg["id"] in self._own_sent:  # это наш автоответ — оставляем как есть
+            self._own_sent.discard(msg["id"])
+            return
         if not storage.is_bold():
             return
         text = msg.get("text") or ""
@@ -157,10 +178,14 @@ class VKMod:
             ar = storage.get_autoresponse()
             if ar["enabled"] and ar["text"]:
                 try:
-                    await self.vk.send(peer, ar["text"])
+                    sent_id = await self.vk.send(peer, plain_text(ar["text"]))
+                    self.stats["sent"] += 1
+                    if sent_id:
+                        self._own_sent.add(sent_id)
                     storage.mark_autoresponded(peer)
                 except Exception as e:  # noqa: BLE001
-                    log.debug(f"автоответ: {e}")
+                    self.stats["send_failed"] += 1
+                    log.warning(f"автоответ не отправлен: {e}")
 
     # ---------- команды ----------
     async def command(self, msg: dict, text: str) -> bool:
@@ -192,6 +217,18 @@ class VKMod:
             except Exception:  # noqa: BLE001
                 pass
 
+        # В беседе цель можно взять из сообщения, на которое ответили:
+        # команду мы сейчас удалим, поэтому смотрим раньше
+        if not args and msg["peer_id"] >= 2_000_000_000 and name in ("mute", "unmute", "dox"):
+            try:
+                full = await self.vk.get_by_id(msg["id"], msg["peer_id"])
+                reply = (full or {}).get("reply_message") or {}
+                author = reply.get("from_id") or (reply.get("peer_id") if reply.get("peer_id", 0) > 0 else None)
+                if author:
+                    msg["target_id"] = int(author)
+            except Exception as e:  # noqa: BLE001
+                log.info(f"не смог прочитать ответ для цели: {e}")
+
         # команда не должна оставаться в переписке
         await self._delete(msg["id"], for_all=True, peer_id=msg["peer_id"])
 
@@ -222,6 +259,8 @@ class VKMod:
     async def _target(self, msg: dict, args: str):
         if args:
             return await self._lookup(args.split()[0])
+        if msg.get("target_id"):
+            return int(msg["target_id"])
         mention = MENTION_RE.search(msg.get("text") or "")
         if mention:
             return int(mention.group(1))
@@ -339,18 +378,25 @@ class VKMod:
         peer = msg["peer_id"]
         await self.notify(f"💥 Спам {count} сообщений в этот чат…")
         sent = failed = 0
+        last_error = ""
         for i in range(count):
             try:
                 await self.vk.send(peer, text)
                 sent += 1
+                self.stats["sent"] += 1
             except Exception as e:  # noqa: BLE001
                 failed += 1
-                log.debug(f"спам: {e}")
+                last_error = f"[{getattr(e, 'code', '?')}] {getattr(e, 'message', e)}"
+                self.stats["send_failed"] += 1
+                log.warning(f"спам: {e}")
                 if is_transient(e):  # лимит/флуд/квота — просто ждём
                     await asyncio.sleep(2)
             if i < count - 1:
                 await asyncio.sleep(SPAM_DELAY)
-        await self.notify(f"✅ Спам: отправлено {sent}, ошибок {failed}")
+        report = f"✅ Спам: отправлено {sent}, ошибок {failed}"
+        if last_error:
+            report += f"\nПричина: {last_error}"
+        await self.notify(report)
 
     async def cmd_bold(self, msg: dict, args: str):
         value = args.strip().lower()
@@ -380,6 +426,7 @@ class VKMod:
             else:
                 await self.notify("🤖 Автоответ ВЫКЛ")
         else:
+            text = plain_text(text)
             storage.set_autoresponse(text, minutes)
             await self.notify(f"🤖 Автоответ включён: «{text}», {minutes} мин.")
 
@@ -398,6 +445,8 @@ class VKMod:
                 f"ВКЛ — «{ar['text']}», {ar['cooldown_minutes']} мин." if ar["enabled"] else "ВЫКЛ"
             ),
             f"🔇 Замучено: {len(mute_list)}",
+            f"📤 Отправлено: {self.stats['sent']}, ошибок: {self.stats['send_failed']}",
+            f"🗑 Удалено: {self.stats['deleted']}, не удалось: {self.stats['delete_failed']}",
         ]
         for uid, name in mute_list[:20]:
             lines.append(f"• {user_label(uid, name)}")

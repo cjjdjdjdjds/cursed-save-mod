@@ -3,6 +3,7 @@
 Сеть и токен не нужны. Запуск:  python tests/smoke_test.py
 """
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -531,6 +532,34 @@ async def run():
                             chat_id=888, is_private=True))
     check("ботам не отвечаем", len(fake.sent) == before)
     storage.disable_autoresponse()
+
+    # ---------------- бэкап состояния (GitHub Gist) ----------------
+    import session_backup as sb
+
+    calls = []
+
+    async def fake_transport(method, url, headers, payload):
+        calls.append((method, url, payload))
+        if method == "GET":
+            body = {"files": {"data.json": {"content": json.dumps({"session": "SESS", "bold": True})}}}
+            return 200, json.dumps(body)
+        return 200, "{}"
+
+    backup_path = tempfile.mktemp(suffix=".json")
+    sb._transport = fake_transport
+    sb.TOKEN, sb.GIST_ID = "gh-token", "gist-id"
+    check("бэкап: включается при токене и gist", sb.enabled() is True)
+    check("бэкап: pull восстанавливает файл", await sb.pull(backup_path) is True)
+    with open(backup_path, encoding="utf-8") as f:
+        restored = json.load(f)
+    check("бэкап: сессия на месте", restored.get("session") == "SESS" and restored.get("bold") is True)
+    check("бэкап: push уходит PATCH-ом", await sb.push(backup_path) is True and calls[-1][0] == "PATCH")
+    check("бэкап: в теле есть файл data.json", "data.json" in calls[-1][2]["files"])
+    sb.TOKEN = ""
+    check("бэкап: без токена выключен", sb.enabled() is False and await sb.pull(backup_path) is False)
+    sb._transport = None
+    if os.path.exists(backup_path):
+        os.unlink(backup_path)
 
     await bot.session.close()
 

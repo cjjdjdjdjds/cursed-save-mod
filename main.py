@@ -8,6 +8,8 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
+import session_backup
+
 from config import API_SOURCE, OWNER_ID, SESSION, TOKEN
 from handlers import router
 from storage import storage
@@ -97,6 +99,11 @@ async def main() -> None:
 
     # --- сессия аккаунта ---
     session = SESSION or storage.get_session()
+    if not session and session_backup.enabled():
+        # после редеплоя локального data.json нет — забираем сохранённое состояние
+        if await session_backup.pull():
+            storage.load()
+            session = storage.get_session()
     if API_SOURCE == "builtin":
         log.warning(
             "Свои API_ID/API_HASH не заданы — использую встроенные ключи Telegram. "
