@@ -11,6 +11,7 @@ class Storage:
     def __init__(self, path: str = DATA_FILE):
         self.path = path
         self.data = {
+            "session": "",  # StringSession аккаунта (если не задана через env)
             "bold": False,
             "autoresponse": {"enabled": False, "text": "", "cooldown_minutes": 5},
             "muted": {},  # user_id(str) -> {username, muted_at, said}
@@ -36,6 +37,14 @@ class Storage:
             os.replace(tmp, self.path)
         except Exception:
             pass
+
+    # --- сессия аккаунта ---
+    def get_session(self) -> str:
+        return str(self.data.get("session") or "")
+
+    def set_session(self, value: str):
+        self.data["session"] = value or ""
+        self.save()
 
     # --- bold ---
     def is_bold(self) -> bool:
