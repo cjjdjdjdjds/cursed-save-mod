@@ -154,7 +154,7 @@ pip install -r requirements.txt pyflakes
 python -m pyflakes *.py tests/smoke_test.py
 python tests/smoke_test.py
 ```
-`tests/smoke_test.py` — 57 проверок без сети и токена: панель (доступ, `/login`, `/bold`, `/autoresponse`, `/status`, `/check`) и логика сессии на фейковом Telethon-клиенте (жирный шрифт с корректными UTF-16-оффсетами, удаление у обоих, «Помолчи.» один раз, кулдаун автоответа, боты/каналы игнорируются).
+`tests/smoke_test.py` — 63 проверки без сети и токена: панель (доступ, `/login`, `/bold`, `/autoresponse`, `/status`, `/check`) и логика сессии на фейковом Telethon-клиенте (жирный шрифт с корректными UTF-16-оффсетами, удаление у обоих, «Помолчи.» один раз, кулдаун автоответа, боты/каналы игнорируются).
 
 ### VK-версия
 ```bash
@@ -162,9 +162,34 @@ cd VK
 pip install -r requirements.txt pyflakes
 python -m pyflakes *.py tests/smoke_test.py
 python check_token.py          # проверка токенов для пула
-python tests/smoke_test.py     # 102 проверки, сеть не нужна
+python tests/smoke_test.py     # 111 проверок, сеть не нужна
 ```
 Подробности — в [`VK/README.md`](VK/README.md) (токен пользователя, `/mute`, `/dox`, `/bold`, `/autoresponse`, `/check`, деплой на Render/Docker).
+
+## 💾 Вход переживает редеплой
+
+По умолчанию StringSession лежит в `data.json`, а на бесплатном Render диск между
+деплоями стирается — поэтому после редеплоя приходилось заново сканировать QR.
+Два способа это убрать, работают одновременно:
+
+**1. Бэкап в GitHub Gist (бесплатно, без диска).** Мод сам отправляет `data.json`
+(вместе с сессией) в приватный гист и забирает обратно при старте:
+
+1. GitHub → Settings → Developer settings → **Tokens (classic)** → Generate new token →
+   галочка **`gist`** → скопируй токен.
+2. `gist.github.com` → New gist → имя файла `data.json`, содержимое `{}` → Create →
+   из адреса возьми id (последняя часть `gist.github.com/ТЫ/<id>`).
+3. Добавь на хостинге переменные `GITHUB_TOKEN` и `GIST_ID` → redeploy.
+
+Теперь после любого редеплоя в логах будет `Состояние восстановлено из гиста`, а аккаунт
+подключится сам — `/login` больше не нужен. Первый вход всё равно разовый.
+
+**2. Постоянный диск (Render, платный $0.25/ГБ).** Service → Disks → Add Disk,
+mount path `/app/data`, затем env `DATA_FILE=/app/data/data.json`. Файл перестаёт
+стираться, ничего больше не нужно.
+
+Если не делать ни то, ни другое — работает как раньше: после редеплоя `/login`
+и `SESSION` в env (команда `/session` покажет строку).
 
 ## 📁 Структура
 ```
@@ -173,6 +198,7 @@ userbot.py         — Telethon: вход, мьют, автоответ, жир�
 handlers.py        — команды бота-панели (/login, /mute, /dox, …)
 check.py           — глубокий анализ файлов
 storage.py         — JSON-состояние (сессия, bold, мьюты, автоответ)
+session_backup.py  — бэкап состояния в GitHub Gist (вход переживает редеплой)
 config.py          — TOKEN / API_ID / API_HASH / SESSION
 utils.py           — парсинг аргументов, экранирование
 tests/smoke_test.py, Dockerfile, docker-compose.yml, render.yaml, CI

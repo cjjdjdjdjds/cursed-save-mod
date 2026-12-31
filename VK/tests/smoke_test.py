@@ -45,6 +45,7 @@ class FakeVK:
         self.download_data = b"hello world"
         self.users = {}
         self.deny_for_all = False
+        self.by_id = None
 
     async def send(self, peer_id, text, **kw):
         self.sent.append((peer_id, text))
@@ -71,6 +72,9 @@ class FakeVK:
 
     async def download(self, url, limit):
         return self.download_data
+
+    async def get_by_id(self, message_ids, peer_id=None):
+        return self.by_id
 
 
 def fresh_storage():
@@ -219,6 +223,48 @@ def main():
     check("права: messages+offline", decode_perms(4096 + 65536) == ["messages", "offline"])
     check("права: пустая маска", decode_perms(0) == [])
     check("права: friends+photos", decode_perms(2 + 4) == ["friends", "photos"])
+
+    print("— мелочи из отчётов —")
+    from handlers import plain_text  # noqa: E402
+
+    check("&quot; → кавычки", plain_text("&quot;привет&quot;") == '"привет"')
+    check("&amp; → амперсанд", plain_text("a &amp; b") == "a & b")
+    check("обычный текст не меняем", plain_text('«текст» 5') == '«текст» 5')
+
+    # автоответ не жирним: нашёл свой же отправленный id и не редактирует
+    st = fresh_storage()
+    st.set_bold(True)
+    st.set_autoresponse("&quot;Я занят&quot;", 5)
+    vk = FakeVK()
+    mod = VKMod(vk)
+    run(mod.handle(msg("привет", out=False, peer=321, mid=60)))
+    check("автоответ: сущности раскрыты", any("Я занят" in t and "quot" not in t for _, t in vk.sent))
+    sent_id = 1
+    run(mod.handle(msg("Я занят", out=True, peer=321, mid=sent_id)))
+    check("автоответ не жирнится", vk.edits == [])
+
+    # /spam: причина ошибки в отчёте
+    class DenyVK(FakeVK):
+        async def send(self, peer_id, text, **kw):
+            if peer_id != OWNER_ID:
+                raise VKError(900, "Нельзя отправить сообщение этому пользователю")
+            return await super().send(peer_id, text, **kw)
+
+    st = fresh_storage()
+    deny = DenyVK()
+    mod = VKMod(deny)
+    run(mod.handle(msg("/spam 3 текст", peer=900, mid=70)))
+    report = "\n".join(t for _, t in deny.sent)
+    check("спам: причина в отчёте", "Причина" in report and "900" in report)
+    check("спам: статистика ошибок", mod.stats["send_failed"] >= 1)
+
+    # цель в беседе — из ответа на сообщение
+    st = fresh_storage()
+    reply_vk = FakeVK()
+    reply_vk.by_id = {"reply_message": {"from_id": 555, "text": "его сообщение"}}
+    mod = VKMod(reply_vk)
+    run(mod.handle(msg("/mute", peer=2_000_000_001, mid=71)))
+    check("мут в беседе по ответу", st.is_muted(555))
 
     print("— разбор аргументов —")
     c, t, err = parse_spam_args("5 привет мир")
@@ -375,6 +421,7 @@ def main():
     run(mod.handle(msg("/status", mid=44)))
     check("/status", any("Статус мода" in t for _, t in vk.sent))
     check("/status: строка про токен", any("🔑 Токен" in t for _, t in vk.sent))
+    check("/status: статистика", any("Отправлено" in t for _, t in vk.sent))
 
     vk = FakeVK()
     mod = VKMod(vk)

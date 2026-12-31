@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import tempfile
 
@@ -15,12 +16,15 @@ from aiogram.types import (
     Message,
 )
 
+import session_backup
 from check import analyze_file
 from qr import qr_png
 from config import API_CANDIDATES, API_SOURCE, MAX_FILE_SIZE, OWNER_ID
 from storage import storage
 from userbot import LoginSession, userbot
 from utils import esc, parse_autoresponse_args, user_label
+
+log = logging.getLogger("save-mod.handlers")
 
 router = Router()
 
@@ -446,6 +450,9 @@ async def _complete_login(message: Message):
     client = login.take_client()
     session_string = LoginSession.dump_session_for(client)
     storage.set_session(session_string)
+    # бэкап во внешнее хранилище: после редеплоя вход подхватится сам
+    if session_backup.enabled() and await session_backup.push():
+        log.info("Сессия сохранена во внешнее хранилище")
     ok = await userbot.adopt(client)
     if not ok:
         await message.answer("❌ Не удалось активировать сессию. Смотри логи.")

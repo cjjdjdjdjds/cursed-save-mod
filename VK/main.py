@@ -33,6 +33,8 @@ STATE = {
     "lp_restarts": 0,
     "messages_scope": None,
     "active_token": "",
+    "mod_stats": {},
+    "owner": "",
 }
 
 QUOTA_HINT = (
@@ -58,6 +60,8 @@ def diag_snapshot() -> dict:
         "last_event_age_sec": int(now - STATE["last_event"]) if STATE["last_event"] else None,
         "last_command": STATE["last_command"],
         "last_error": STATE["last_error"],
+        "mod": STATE["mod_stats"],
+        "account": STATE["owner"],
         "hint": HEALTH_HINT if not STATE["last_event"] else "события доходят",
     }
 
@@ -251,6 +255,8 @@ async def main():
             await health.cleanup()
         sys.exit(1)
 
+    if me is not None:
+        STATE["owner"] = f"{me.get('first_name', '')} {me.get('last_name', '')}".strip() + f" id{me.get('id')}"
     if me is None:
         log.warning("Профиль владельца получить не удалось — запускаюсь всё равно, long poll сам дождётся VK")
     else:
@@ -275,6 +281,7 @@ async def main():
         STATE["last_command"] = f"/{name} peer={msg.get('peer_id')}"
 
     mod = VKMod(vk, on_command=on_command)
+    STATE["mod_stats"] = mod.stats
     stop = asyncio.Event()
 
     loop = asyncio.get_running_loop()
