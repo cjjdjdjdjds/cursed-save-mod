@@ -7,7 +7,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
-from config import API_HASH, API_ID, OWNER_ID, SESSION, TOKEN
+from config import API_SOURCE, OWNER_ID, SESSION, TOKEN
 from handlers import router
 from storage import storage
 from userbot import userbot
@@ -75,9 +75,12 @@ async def main() -> None:
 
     # --- сессия аккаунта ---
     session = SESSION or storage.get_session()
-    if not (API_ID and API_HASH):
-        log.warning("API_ID/API_HASH не заданы — аккаунт подключить нельзя (см. my.telegram.org)")
-    elif session:
+    if API_SOURCE == "builtin":
+        log.warning(
+            "Свои API_ID/API_HASH не заданы — использую встроенные ключи Telegram. "
+            "Аккаунт может получить ограничения; безопаснее указать свои (my.telegram.org)."
+        )
+    if session:
         if await userbot.start(session):
             if SESSION and not storage.get_session():
                 storage.set_session(SESSION)

@@ -12,6 +12,7 @@ class Storage:
         self.path = path
         self.data = {
             "session": "",  # StringSession аккаунта (если не задана через env)
+            "api": {"id": 0, "hash": ""},  # свои api_id/api_hash, введённые через /apikeys
             "bold": False,
             "autoresponse": {"enabled": False, "text": "", "cooldown_minutes": 5},
             "muted": {},  # user_id(str) -> {username, muted_at, said}
@@ -44,6 +45,22 @@ class Storage:
 
     def set_session(self, value: str):
         self.data["session"] = value or ""
+        self.save()
+
+    # --- свои ключи API ---
+    def get_api(self) -> tuple[int, str] | None:
+        api = self.data.get("api") or {}
+        try:
+            api_id = int(api.get("id") or 0)
+        except (TypeError, ValueError):
+            api_id = 0
+        api_hash = str(api.get("hash") or "")
+        if api_id and api_hash:
+            return api_id, api_hash
+        return None
+
+    def set_api(self, api_id: int, api_hash: str):
+        self.data["api"] = {"id": int(api_id), "hash": api_hash}
         self.save()
 
     # --- bold ---

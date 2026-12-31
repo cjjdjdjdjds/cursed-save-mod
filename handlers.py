@@ -9,7 +9,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from check import analyze_file
-from config import API_HASH, API_ID, MAX_FILE_SIZE, OWNER_ID
+from config import API_CANDIDATES, API_SOURCE, MAX_FILE_SIZE, OWNER_ID
 from storage import storage
 from userbot import LoginSession, userbot
 from utils import esc, parse_autoresponse_args, user_label
@@ -40,11 +40,17 @@ async def safe_delete(message: Message):
         pass
 
 
+def api_source_label() -> str:
+    if storage.get_api():
+        return "свои (через /apikeys)"
+    return "свои (env)" if API_SOURCE == "env" else "встроенные"
+
+
 def account_line() -> str:
     if userbot.ready:
         return f"🟢 Аккаунт подключён: <b>{esc(userbot.username)}</b> (сессия активна)"
-    if not (API_ID and API_HASH):
-        return "🔴 Аккаунт не подключён — не заданы <code>API_ID</code> и <code>API_HASH</code>"
+    if not API_CANDIDATES:
+        return "🔴 Аккаунт не подключён — нет ни одного api_id"
     return "🔴 Аккаунт не подключён — отправь /login"
 
 
@@ -60,7 +66,8 @@ def status_text() -> str:
         f"{account_line()}\n"
         f"🅱️ Жирный шрифт для твоих сообщений: <b>{bold}</b>\n"
         f"🤖 Автоответчик: <b>{ar_str}</b>\n"
-        f"🔇 Замученных: <b>{len(muted)}</b>"
+        f"🔇 Замученных: <b>{len(muted)}</b>\n"
+        f"🔑 Ключи API: <b>{api_source_label()}</b>"
     )
 
 
@@ -69,7 +76,8 @@ HELP_TEXT = (
     "🔐 <b>/login</b> — подключить аккаунт: кнопка «Подключить устройство», "
     "Telegram сам спросит подтверждение.\n"
     "Запасной путь: <code>/login phone</code> — номер + код.\n"
-    "/logout — отключить, /session — строка сессии для переноса, /cancel — отменить вход.\n\n"
+    "/logout — отключить, /session — строка сессии для переноса, /cancel — отменить вход.\n"
+    "/apikeys — свои api_id/api_hash (если встроенные не подходят).\n\n"
     "🔇 <b>/mute</b> — замутить: удаляет его новые сообщения <b>у тебя и у него</b> "
     "и пишет ему «Помолчи.».\n"
     "Ответь на пересланное сообщение или укажи <code>@username</code> / <code>id</code> / <code>+7…</code>.\n\n"
@@ -116,9 +124,9 @@ async def cmd_start(message: Message):
         "Я работаю не как бот-админ в чатах, а как <b>твоё подключённое устройство</b>: "
         "после /login у тебя в Telegram появится новая сессия (Настройки → Устройства), "
         "и я смогу читать личные переписки, удалять сообщения у собеседника и писать от твоего имени.\n\n"
-        "Что нужно один раз:\n"
-        "1️⃣ <code>API_ID</code> и <code>API_HASH</code> с my.telegram.org → API development tools\n"
-        "2️⃣ /login → кнопка <b>«Подключить устройство»</b> → подтверди в Telegram → готово\n\n"
+        "Подключение в один шаг:\n"
+        "1️⃣ /login → кнопка <b>«Подключить устройство»</b>\n"
+        "2️⃣ Подтверди в Telegram (окно «Подключить устройство?») → готово\n\n"
         f"{status_text()}\n\n"
         "Дальше — /help."
     )
@@ -147,6 +155,12 @@ async def cmd_status(message: Message):
 
 # ---------------- подключение аккаунта ----------------
 
+BUILTIN_NOTE = (
+    "⚠️ <i>Работаю на встроенных ключах Telegram (свои API_ID/API_HASH не заданы). "
+    "Это работает, но аккаунт может получить ограничения. Свои ключи надёжнее: "
+    "my.telegram.org → API development tools → переменные API_ID и API_HASH.</i>"
+)
+
 LOGIN_TEXT = (
     "🔐 <b>Подключение аккаунта</b>\n\n"
     "1️⃣ Открой этот чат на телефоне, где Telegram уже открыт под тобой.\n"
@@ -157,7 +171,7 @@ LOGIN_TEXT = (
 )
 
 KEY_TEXT = (
-    "⚙️ <b>Сначала ключи API.</b>\n\n"
+    "⚙️ <b>Нет ключей API.</b>\n\n"
     "1. Зайди на <a href=\"https://my.telegram.org\">my.telegram.org</a> под своим номером\n"
     "2. API development tools → создай приложение\n"
     "3. Добавь в переменные окружения <code>API_ID</code> и <code>API_HASH</code>\n"
@@ -194,17 +208,18 @@ async def _start_qr_login(message: Message):
         await message.answer(f"❌ Не удалось начать вход: <code>{esc(str(e)[:200])}</code>")
         return
 
+    text = LOGIN_TEXT + ("\n\n" + BUILTIN_NOTE if API_SOURCE == "builtin" else "")
     try:
-        msg = await message.answer(LOGIN_TEXT, reply_markup=login_kb(url))
+        msg = await message.answer(text, reply_markup=login_kb(url))
     except TelegramAPIError:
         # если Telegram не принял tg:// в кнопке — показываем ссылку текстом
-        msg = await message.answer(LOGIN_TEXT + f"\n\n🔗 <code>{esc(url)}</code>")
+        msg = await message.answer(text + f"\n\n🔗 <code>{esc(url)}</code>")
     login.msg = msg
     pending_login = login
 
     async def on_refresh(new_url: str):
         try:
-            await msg.edit_text(LOGIN_TEXT, reply_markup=login_kb(new_url))
+            await msg.edit_text(text, reply_markup=login_kb(new_url))
         except TelegramAPIError:
             pass
 
@@ -262,7 +277,7 @@ async def cmd_login(message: Message, command: CommandObject):
             "/logout — отключить, /session — строка сессии."
         )
         return
-    if not (API_ID and API_HASH):
+    if not API_CANDIDATES:
         await message.answer(KEY_TEXT)
         return
 
@@ -331,6 +346,44 @@ async def cmd_session(message: Message):
         "🔑 <b>StringSession</b> (для переменной <code>SESSION</code> в облаке):\n\n"
         f"<code>{esc(current)}</code>\n\n"
         "⚠️ Это полный доступ к аккаунту. Никому не пересылай, после переноса удали сообщение."
+    )
+
+
+@router.message(Command("apikeys"))
+async def cmd_apikeys(message: Message, command: CommandObject):
+    """Свои api_id/api_hash можно вписать без передеплоя — прямо в боте."""
+    if await deny_if_not_owner(message):
+        return
+    if message.chat.type != ChatType.PRIVATE:
+        await message.answer("🔑 Ключи принимаю только в личке.")
+        return
+
+    args = (command.args or "").split()
+    current = storage.get_api()
+    if len(args) < 2:
+        if current:
+            source = f"свои: <code>{current[0]}</code> / <code>{current[1][:6]}…</code>"
+        elif API_SOURCE == "env":
+            source = "из переменных окружения"
+        else:
+            source = "встроенные ключи Telegram"
+        await message.answer(
+            f"🔑 <b>Ключи API</b> — {source}\n\n"
+            "Заменить: <code>/apikeys &lt;api_id&gt; &lt;api_hash&gt;</code>\n"
+            "<i>Свои ключи выдаёт my.telegram.org. Встроенные работают, но аккаунт "
+            "может словить ограничения.</i>"
+        )
+        return
+
+    raw_id, api_hash = args[0], args[1].strip()
+    if not raw_id.isdigit() or len(api_hash) < 16:
+        await message.answer("⚠️ Формат: <code>/apikeys 1234567 0123456789abcdef0123456789abcdef</code>")
+        return
+    storage.set_api(int(raw_id), api_hash)
+    await safe_delete(message)
+    await message.answer(
+        f"✅ Ключи сохранены: <code>{int(raw_id)}</code>.\n"
+        "Подключение пойдёт через них. Если аккаунт уже подключён — /logout и /login заново."
     )
 
 
@@ -691,7 +744,7 @@ async def cb_commands(callback: CallbackQuery):
         await callback.answer("⛔ Доступ запрещён.", show_alert=True)
         return
     hints = {
-        "cmd_login": "🔐 /login — подключить аккаунт (API_ID/API_HASH + номер + код).",
+        "cmd_login": "🔐 /login — кнопка «Подключить устройство» и подтверждение в Telegram.",
         "cmd_mute": "🔇 /mute @user — удалять его новые сообщения у обоих и писать «Помолчи.»",
         "cmd_unmute": "🔊 /unmute @user — снять мьют.",
         "cmd_dox": "🕵️ /dox @user — телефон, bio, общие чаты, активность, фото.",

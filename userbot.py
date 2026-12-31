@@ -11,6 +11,9 @@ from datetime import datetime, timezone
 
 from telethon import TelegramClient, events, functions
 from telethon.errors import (
+    ApiIdInvalidError,
+    ApiIdPublishedFloodError,
+    ConnectionApiIdInvalidError,
     FloodWaitError,
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
@@ -28,7 +31,7 @@ from telethon.tl.types import (
     UserStatusRecently,
 )
 
-from config import API_HASH, API_ID, SPAM_DELAY
+from config import API_CANDIDATES, SPAM_DELAY
 from storage import storage
 
 log = logging.getLogger("save-mod.userbot")
@@ -83,8 +86,24 @@ def human_status(user) -> str:
     return "скрыт"
 
 
+# Ошибки «Telegram не принимает этот api_id»
+API_REJECTED = (ApiIdInvalidError, ApiIdPublishedFloodError, ConnectionApiIdInvalidError)
+
+
+def api_candidates() -> list:
+    """Свои ключи из /apikeys → переменные окружения → встроенные ключи клиентов."""
+    pairs = []
+    stored = storage.get_api()
+    if stored:
+        pairs.append(stored)
+    for pair in API_CANDIDATES:
+        if pair not in pairs:
+            pairs.append(pair)
+    return pairs
+
+
 def _need_credentials() -> bool:
-    return not (API_ID and API_HASH)
+    return not api_candidates()
 
 
 class Userbot:
@@ -117,20 +136,36 @@ class Userbot:
         if self.ready:
             return True
 
-        client = TelegramClient(StringSession(session_string), API_ID, API_HASH, **DEVICE)
-        try:
-            await client.connect()
-            if not await client.is_user_authorized():
-                log.warning("Сессия не авторизована (отозвана или битая)")
-                await client.disconnect()
-                return False
-            self.me = await client.get_me()
-        except Exception as e:  # noqa: BLE001
-            log.error(f"Не удалось подключить сессию: {e}")
+        client = None
+        last_error = None
+        for api_id, api_hash in api_candidates():
+            client = TelegramClient(StringSession(session_string), api_id, api_hash, **DEVICE)
             try:
-                await client.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+                await client.connect()
+                if not await client.is_user_authorized():
+                    log.warning("Сессия не авторизована (отозвана или битая)")
+                    await client.disconnect()
+                    return False
+                self.me = await client.get_me()
+                break
+            except API_REJECTED as e:
+                # Telegram не принял api_id — пробуем следующий
+                log.warning(f"api_id {api_id} отклонён Telegram: {type(e).__name__}")
+                last_error = e
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                client = None
+            except Exception as e:  # noqa: BLE001
+                log.error(f"Не удалось подключить сессию: {e}")
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
+        if client is None:
+            log.error(f"Ни один api_id не подошёл: {last_error}")
             return False
 
         self.client = client
@@ -401,12 +436,32 @@ class LoginSession:
     async def start_qr(self) -> str:
         """Готовит QR-токен и возвращает tg://login-ссылку для кнопки."""
         if _need_credentials():
-            raise RuntimeError("API_ID/API_HASH не заданы")
-        self.client = TelegramClient(StringSession(), API_ID, API_HASH, **DEVICE)
-        await self.client.connect()
-        self.qr = await self.client.qr_login()
-        self.stage = "qr"
-        return self.qr.url
+            raise RuntimeError("Нет ни одного api_id")
+        last_error = None
+        for api_id, api_hash in api_candidates():
+            client = TelegramClient(StringSession(), api_id, api_hash, **DEVICE)
+            try:
+                await client.connect()
+                qr = await client.qr_login()
+            except API_REJECTED as e:
+                log.warning(f"api_id {api_id} отклонён Telegram: {type(e).__name__}")
+                last_error = e
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            except Exception:
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self.client = client
+            self.qr = qr
+            self.stage = "qr"
+            return self.qr.url
+        raise last_error or RuntimeError("Не удалось подобрать api_id")
 
     async def wait_qr(self, on_refresh=None, timeout: float = 25.0) -> str:
         """Ждёт подтверждения в Telegram.
@@ -437,12 +492,32 @@ class LoginSession:
     # ---- вход по номеру и коду (запасной путь) ----
     async def send_code(self, phone: str):
         if _need_credentials():
-            raise RuntimeError("API_ID/API_HASH не заданы")
-        self.client = TelegramClient(StringSession(), API_ID, API_HASH, **DEVICE)
-        await self.client.connect()
-        await self.client.send_code_request(phone)
-        self.phone = phone
-        self.stage = "code"
+            raise RuntimeError("Нет ни одного api_id")
+        last_error = None
+        for api_id, api_hash in api_candidates():
+            client = TelegramClient(StringSession(), api_id, api_hash, **DEVICE)
+            try:
+                await client.connect()
+                await client.send_code_request(phone)
+            except API_REJECTED as e:
+                log.warning(f"api_id {api_id} отклонён Telegram: {type(e).__name__}")
+                last_error = e
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            except Exception:
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self.client = client
+            self.phone = phone
+            self.stage = "code"
+            return
+        raise last_error or RuntimeError("Не удалось подобрать api_id")
 
     async def submit_code(self, code: str) -> str:
         """Возвращает: 'ok' | 'password' | 'invalid' | 'expired'."""

@@ -237,6 +237,10 @@ async def run():
     def last():
         return bot.session.sent[-1][1] if bot.session.sent else ""
 
+    async def status_text_async():
+        await send("/status")
+        return last()
+
     async def send(text, **kwargs):
         msg = make_message(text, **kwargs)
         await dp.feed_update(bot, Update(update_id=msg.message_id, message=msg))
@@ -256,9 +260,8 @@ async def run():
           all(c in last() for c in ["/login", "/mute", "/unmute", "/dox", "/spam",
                                     "/autoresponse", "/bold", "/check"]))
 
-    # /login без API_ID/API_HASH
-    await send("/login")
-    check("/login просит API-ключи", "my.telegram.org" in last(), last())
+    # /login без сессии: показываем предупреждение о встроенных ключах
+    check("статус знает про встроенные ключи", "встроенные" in (await status_text_async()), "")
 
     # Команды, требующие сессию
     for cmd in ["/mute @user", "/unmute @user", "/dox @user", "/spam 3 привет @user"]:
@@ -311,12 +314,19 @@ async def run():
     await send("просто сообщение")
     check("текст вне логина игнорируется", len(bot.session.sent) == before)
 
+    # ---------------- свои ключи API через бота ----------------
+    await send("/apikeys")
+    check("/apikeys показывает источник", "встроенные" in last(), last())
+    await send("/apikeys 1234567 0123456789abcdef0123456789abcdef")
+    check("/apikeys сохраняет ключи", "сохранены" in last(), last())
+    check("ключи в хранилище", storage.get_api() == (1234567, "0123456789abcdef0123456789abcdef"))
+    await send("/status")
+    check("/status видит свои ключи", "apikeys" in last(), last())
+    storage.set_api(0, "")
+    await send("/apikeys abc def")
+    check("/apikeys валидирует формат", "Формат" in last(), last())
+
     # ---------------- /login по кнопке (родной вход Telegram) ----------------
-    import handlers as H
-
-    saved_id, saved_hash = H.API_ID, H.API_HASH
-    H.API_ID, H.API_HASH = 123456, "abcdef"
-
     async def fake_start_qr(self):
         self.qr = FakeQR([])
         self.stage = "qr"
@@ -341,7 +351,6 @@ async def run():
         check("фоновый вход сообщает о сбое", "Вход не завершён" in last(), last())
     finally:
         LoginSession.start_qr, LoginSession.wait_qr = orig_start, orig_wait
-        H.API_ID, H.API_HASH = saved_id, saved_hash
 
     # ---------------- Часть 2: логика сессии ----------------
     ub = Userbot()
