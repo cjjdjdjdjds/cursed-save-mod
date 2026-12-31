@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 
@@ -65,7 +66,9 @@ def status_text() -> str:
 
 HELP_TEXT = (
     "📋 <b>Команды SAVE-мода</b>\n\n"
-    "🔐 <b>/login</b> — подключить аккаунт (сессия, как новое устройство).\n"
+    "🔐 <b>/login</b> — подключить аккаунт: кнопка «Подключить устройство», "
+    "Telegram сам спросит подтверждение.\n"
+    "Запасной путь: <code>/login phone</code> — номер + код.\n"
     "/logout — отключить, /session — строка сессии для переноса, /cancel — отменить вход.\n\n"
     "🔇 <b>/mute</b> — замутить: удаляет его новые сообщения <b>у тебя и у него</b> "
     "и пишет ему «Помолчи.».\n"
@@ -115,7 +118,7 @@ async def cmd_start(message: Message):
         "и я смогу читать личные переписки, удалять сообщения у собеседника и писать от твоего имени.\n\n"
         "Что нужно один раз:\n"
         "1️⃣ <code>API_ID</code> и <code>API_HASH</code> с my.telegram.org → API development tools\n"
-        "2️⃣ /login → номер → код из Telegram → пароль 2FA (если есть)\n\n"
+        "2️⃣ /login → кнопка <b>«Подключить устройство»</b> → подтверди в Telegram → готово\n\n"
         f"{status_text()}\n\n"
         "Дальше — /help."
     )
@@ -144,10 +147,114 @@ async def cmd_status(message: Message):
 
 # ---------------- подключение аккаунта ----------------
 
+LOGIN_TEXT = (
+    "🔐 <b>Подключение аккаунта</b>\n\n"
+    "1️⃣ Открой этот чат на телефоне, где Telegram уже открыт под тобой.\n"
+    "2️⃣ Нажми кнопку ниже — Telegram сам покажет окно "
+    "<b>«Подключить устройство?»</b> с названием <i>SAVE Mod</i>.\n"
+    "3️⃣ Жми <b>Подключить</b> — дальше всё автоматически.\n\n"
+    "<i>Ссылка живёт ~30 секунд и обновляется сама. /cancel — отменить.</i>"
+)
+
+KEY_TEXT = (
+    "⚙️ <b>Сначала ключи API.</b>\n\n"
+    "1. Зайди на <a href=\"https://my.telegram.org\">my.telegram.org</a> под своим номером\n"
+    "2. API development tools → создай приложение\n"
+    "3. Добавь в переменные окружения <code>API_ID</code> и <code>API_HASH</code>\n"
+    "4. Перезапусти бота и снова /login"
+)
+
+
+def login_kb(url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✅ Подключить устройство", url=url)]]
+    )
+
+
+async def _drop_login():
+    global pending_login
+    login = pending_login
+    pending_login = None
+    if login is None:
+        return
+    if login.task is not None and not login.task.done():
+        login.task.cancel()
+    await login.close()
+
+
+async def _start_qr_login(message: Message):
+    """Родной вход Telegram: кнопка → подтверждение в приложении → сессия готова."""
+    global pending_login
+    await _drop_login()
+    login = LoginSession()
+    try:
+        url = await login.start_qr()
+    except Exception as e:  # noqa: BLE001
+        await login.close()
+        await message.answer(f"❌ Не удалось начать вход: <code>{esc(str(e)[:200])}</code>")
+        return
+
+    try:
+        msg = await message.answer(LOGIN_TEXT, reply_markup=login_kb(url))
+    except TelegramAPIError:
+        # если Telegram не принял tg:// в кнопке — показываем ссылку текстом
+        msg = await message.answer(LOGIN_TEXT + f"\n\n🔗 <code>{esc(url)}</code>")
+    login.msg = msg
+    pending_login = login
+
+    async def on_refresh(new_url: str):
+        try:
+            await msg.edit_text(LOGIN_TEXT, reply_markup=login_kb(new_url))
+        except TelegramAPIError:
+            pass
+
+    async def waiter():
+        global pending_login
+        result = await login.wait_qr(on_refresh)
+        if pending_login is not login:
+            return  # отменено или заменено новым входом
+        if result == "ok":
+            await _complete_login(message)
+        elif result == "password":
+            await message.answer("🔒 Включена двухэтапная защита — пришли пароль (сообщение удалю).")
+        else:
+            pending_login = None
+            await login.close()
+            await message.answer(
+                f"⌛ Вход не завершён: <code>{esc(result[6:][:200])}</code>\nПопробуй /login заново."
+            )
+
+    login.task = asyncio.create_task(waiter())
+
+
+async def _start_phone_step(message: Message, phone: str):
+    """Запасной путь: номер + код из Telegram."""
+    global pending_login
+    await _drop_login()
+    phone = phone.replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
+    if not phone.startswith("+"):
+        phone = "+" + phone.lstrip("+")
+    login = LoginSession()
+    try:
+        await login.send_code(phone)
+    except Exception as e:  # noqa: BLE001
+        await login.close()
+        await message.answer(f"❌ Не удалось отправить код: <code>{esc(str(e)[:200])}</code>")
+        return
+    pending_login = login
+    await message.answer(
+        "📩 Код отправлен в Telegram (чат «Telegram») или SMS.\n"
+        "Пришли его сюда — например <code>12345</code>."
+    )
+
+
 @router.message(Command("login"))
 async def cmd_login(message: Message, command: CommandObject):
     global pending_login
     if await deny_if_not_owner(message):
+        return
+    if message.chat.type != ChatType.PRIVATE:
+        await message.answer("🔐 Вход только в личке с ботом — напиши мне туда.")
         return
     if userbot.ready:
         await message.answer(
@@ -156,58 +263,35 @@ async def cmd_login(message: Message, command: CommandObject):
         )
         return
     if not (API_ID and API_HASH):
+        await message.answer(KEY_TEXT)
+        return
+
+    args = (command.args or "").strip()
+    low = args.lower()
+    if low in ("phone", "номер", "код", "code"):
+        await _drop_login()
+        pending_login = LoginSession()
+        pending_login.stage = "phone"
         await message.answer(
-            "⚙️ <b>Сначала ключи API.</b>\n\n"
-            "1. Зайди на <a href=\"https://my.telegram.org\">my.telegram.org</a> под своим номером\n"
-            "2. API development tools → создай приложение\n"
-            "3. В переменные окружения добавь <code>API_ID</code> и <code>API_HASH</code>\n"
-            "4. Перезапусти бота и снова /login"
+            "📱 Пришли номер в формате <code>+79991234567</code>.\n"
+            "<i>Сообщение с номером я удалю. /cancel — отменить.</i>"
         )
         return
-
-    phone = (command.args or "").strip()
-    if phone:
-        await _start_phone_step(message, phone)
+    if args and (args.startswith("+") or args.replace("+", "").isdigit()):
+        await _start_phone_step(message, args)
         return
 
-    pending_login = LoginSession()
-    pending_login.stage = "phone"
-    await message.answer(
-        "🔐 <b>Подключение аккаунта</b>\n\n"
-        "Отправь номер телефона в формате <code>+79991234567</code>.\n"
-        "Telegram пришлёт код в приложение — это и есть «разрешение на доступ к сообщениям».\n\n"
-        "<i>Сообщение с номером я удалю. /cancel — отменить.</i>"
-    )
-
-
-async def _start_phone_step(message: Message, phone: str):
-    global pending_login
-    phone = phone.replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
-    if not phone.startswith("+"):
-        phone = "+" + phone.lstrip("+")
-    pending_login = LoginSession()
-    try:
-        await pending_login.send_code(phone)
-    except Exception as e:  # noqa: BLE001
-        pending_login = None
-        await message.answer(f"❌ Не удалось отправить код: <code>{esc(str(e)[:200])}</code>")
-        return
-    await message.answer(
-        "📩 Код отправлен в Telegram (чат «Telegram» / SMS).\n"
-        "Пришли код сюда — например <code>12345</code> или <code>1 2 3 4 5</code>."
-    )
+    await _start_qr_login(message)
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message):
-    global pending_login
     if await deny_if_not_owner(message):
         return
     if pending_login is None:
         await message.answer("Нечего отменять.")
         return
-    await pending_login.close()
-    pending_login = None
+    await _drop_login()
     await message.answer("❌ Вход отменён.")
 
 
@@ -236,6 +320,9 @@ async def cmd_logout(message: Message):
 async def cmd_session(message: Message):
     if await deny_if_not_owner(message):
         return
+    if message.chat.type != ChatType.PRIVATE:
+        await message.answer("🔑 Строку сессии показываю только в личке.")
+        return
     current = storage.get_session()
     if not current:
         await message.answer("Сессии нет — сначала /login.")
@@ -247,24 +334,35 @@ async def cmd_session(message: Message):
     )
 
 
-async def _finish_login(message: Message):
+async def _complete_login(message: Message):
+    """Завершает вход: сохраняет сессию и включает аккаунт в моде."""
     global pending_login
     login = pending_login
+    if login is None or login.client is None:
+        await message.answer("❌ Сессия потеряна, попробуй /login заново.")
+        return
     pending_login = None
     client = login.take_client()
-    session_string = login.dump_session_for(client)
+    session_string = LoginSession.dump_session_for(client)
     storage.set_session(session_string)
     ok = await userbot.adopt(client)
     if not ok:
-        await message.answer("❌ Сессия создана, но подключить не удалось. Проверь логи.")
+        await message.answer("❌ Не удалось активировать сессию. Смотри логи.")
         return
-    await message.answer(
+
+    done_text = (
         f"✅ <b>Аккаунт подключён: {esc(userbot.username)}</b>\n\n"
-        "Теперь я вижу твои личные чаты и могу писать/удалять от твоего имени.\n\n"
+        "Готово — теперь я вижу твои чаты и пишу от твоего имени.\n"
         "Дальше: /mute, /dox, /spam, /autoresponse, /bold.\n\n"
-        "<i>Для облака: /session → скопируй строку в переменную SESSION, чтобы сессия жила после редеплоя.</i>",
-        reply_markup=panel(),
+        "<i>Для облака: /session → строку в переменную SESSION, чтобы вход сохранился после редеплоя.</i>"
     )
+    if login.msg is not None:
+        try:
+            await login.msg.edit_text(done_text, reply_markup=None)
+            return
+        except TelegramAPIError:
+            pass
+    await message.answer(done_text, reply_markup=panel())
 
 
 # ---------------- мьют ----------------
@@ -631,7 +729,7 @@ async def login_input(message: Message):
             await message.answer(f"❌ Ошибка входа: <code>{esc(str(e)[:200])}</code>\n/cancel — начать заново.")
             return
         if result == "ok":
-            await _finish_login(message)
+            await _complete_login(message)
         elif result == "password":
             await message.answer("🔒 Включена двухэтапная защита — пришли пароль 2FA.")
         elif result == "expired":
@@ -648,6 +746,6 @@ async def login_input(message: Message):
             await message.answer(f"❌ Ошибка входа: <code>{esc(str(e)[:200])}</code>\n/cancel — начать заново.")
             return
         if result == "ok":
-            await _finish_login(message)
+            await _complete_login(message)
         else:
             await message.answer("❌ Неверный пароль 2FA. Ещё раз или /cancel.")

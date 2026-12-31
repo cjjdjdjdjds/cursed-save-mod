@@ -31,12 +31,13 @@ from aiogram.types import (  # noqa: E402
     Update,
     User,
 )
+from telethon.errors import SessionPasswordNeededError  # noqa: E402
 from telethon.tl.types import MessageEntityBold  # noqa: E402
 
 from config import OWNER_ID  # noqa: E402
 from handlers import router  # noqa: E402
 from storage import storage  # noqa: E402
-from userbot import Userbot  # noqa: E402
+from userbot import LoginSession, Userbot  # noqa: E402
 
 BOT_ID = 999000111
 BOT_USER = User(id=BOT_ID, is_bot=True, first_name="SaveBot", username="save_test_bot")
@@ -69,6 +70,7 @@ class FakeSession(BaseSession):
         if name == "SendMessage":
             self.sent.append((method.chat_id, method.text))
             self.answered.append(method.text)
+            self.last_markup = method.reply_markup
             MSG_ID[0] += 1
             msg = Message(
                 message_id=MSG_ID[0],
@@ -191,6 +193,29 @@ class FakeTGClient:
         return items[0]
 
 
+class FakeQR:
+    """Подменяет QRLogin: сценарий задаётся списком действий."""
+
+    def __init__(self, actions):
+        self.actions = list(actions)
+        self.url = "tg://login?token=0"
+        self.recreated = 0
+
+    async def wait(self, timeout=None):
+        action = self.actions.pop(0) if self.actions else "ok"
+        if action == "timeout":
+            raise asyncio.TimeoutError
+        if action == "password":
+            raise SessionPasswordNeededError(None)
+        if isinstance(action, Exception):
+            raise action
+        return None
+
+    async def recreate(self):
+        self.recreated += 1
+        self.url = f"tg://login?token={self.recreated}"
+
+
 def text_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
@@ -286,12 +311,67 @@ async def run():
     await send("просто сообщение")
     check("текст вне логина игнорируется", len(bot.session.sent) == before)
 
+    # ---------------- /login по кнопке (родной вход Telegram) ----------------
+    import handlers as H
+
+    saved_id, saved_hash = H.API_ID, H.API_HASH
+    H.API_ID, H.API_HASH = 123456, "abcdef"
+
+    async def fake_start_qr(self):
+        self.qr = FakeQR([])
+        self.stage = "qr"
+        return "tg://login?token=TESTTOKEN"
+
+    async def fake_wait_qr(self, on_refresh=None, timeout=25.0):
+        await asyncio.sleep(0)
+        return "error:тестовый стоп"
+
+    orig_start, orig_wait = LoginSession.start_qr, LoginSession.wait_qr
+    LoginSession.start_qr, LoginSession.wait_qr = fake_start_qr, fake_wait_qr
+    try:
+        await send("/login")
+        markup = getattr(bot.session, "last_markup", None)
+        button = markup.inline_keyboard[0][0] if markup else None
+        check("кнопка «Подключить» с tg://login",
+              button is not None and button.url == "tg://login?token=TESTTOKEN"
+              and "Подключить" in button.text,
+              str(button))
+        check("инструкция про окно Telegram", "Подключить устройство" in last())
+        await asyncio.sleep(0.05)
+        check("фоновый вход сообщает о сбое", "Вход не завершён" in last(), last())
+    finally:
+        LoginSession.start_qr, LoginSession.wait_qr = orig_start, orig_wait
+        H.API_ID, H.API_HASH = saved_id, saved_hash
+
     # ---------------- Часть 2: логика сессии ----------------
     ub = Userbot()
     fake = FakeTGClient()
     ub.client = fake
     ub.me = FakeTGSender(OWNER_ID, username="owner")
     ub._register_handlers()
+
+    # --- QR: перевыпуск токена и 2FA ---
+    login = LoginSession()
+    login.qr = FakeQR(["timeout", "ok"])
+    urls = []
+
+    async def on_refresh(url):
+        urls.append(url)
+
+    result = await login.wait_qr(on_refresh)
+    check("QR перевыпускается по таймауту", result == "ok" and len(urls) == 1, f"{result} {urls}")
+    check("кнопка получает новый токен", urls and urls[0] == "tg://login?token=1")
+
+    login2 = LoginSession()
+    login2.qr = FakeQR(["password"])
+    result2 = await login2.wait_qr()
+    check("2FA переводит вход в режим пароля",
+          result2 == "password" and login2.stage == "password", result2)
+
+    login3 = LoginSession()
+    login3.qr = FakeQR([RuntimeError("boom")])
+    result3 = await login3.wait_qr()
+    check("ошибка QR возвращается текстом", result3.startswith("error:"), result3)
 
     on_out = fake.handler("NewMessage", True)
     on_in = fake.handler("NewMessage", False)
