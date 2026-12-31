@@ -6,9 +6,17 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 from check import analyze_file
+from qr import qr_png
 from config import API_CANDIDATES, API_SOURCE, MAX_FILE_SIZE, OWNER_ID
 from storage import storage
 from userbot import LoginSession, userbot
@@ -163,11 +171,13 @@ BUILTIN_NOTE = (
 
 LOGIN_TEXT = (
     "🔐 <b>Подключение аккаунта</b>\n\n"
-    "1️⃣ Открой этот чат на телефоне, где Telegram уже открыт под тобой.\n"
-    "2️⃣ Нажми кнопку ниже — Telegram сам покажет окно "
-    "<b>«Подключить устройство?»</b> с названием <i>SAVE Mod</i>.\n"
-    "3️⃣ Жми <b>Подключить</b> — дальше всё автоматически.\n\n"
-    "<i>Ссылка живёт ~30 секунд и обновляется сама. /cancel — отменить.</i>"
+    "1️⃣ В Telegram: <b>Настройки → Устройства → Подключить устройство</b> "
+    "(Settings → Devices → Add Device).\n"
+    "2️⃣ Наведи камеру на этот QR.\n"
+    "3️⃣ Telegram покажет <b>«Подключить устройство?»</b> с именем <i>SAVE Mod</i> — "
+    "жми <b>Подключить</b>.\n\n"
+    "<i>QR живёт ~30 секунд и обновляется сам. Кнопка ниже — для клиентов, "
+    "которые подтверждают вход по ссылке. /cancel — отменить.</i>"
 )
 
 KEY_TEXT = (
@@ -177,6 +187,13 @@ KEY_TEXT = (
     "3. Добавь в переменные окружения <code>API_ID</code> и <code>API_HASH</code>\n"
     "4. Перезапусти бота и снова /login"
 )
+
+
+def qr_caption() -> str:
+    text = LOGIN_TEXT
+    if API_SOURCE == "builtin":
+        text += "\n\n" + BUILTIN_NOTE
+    return text
 
 
 def login_kb(url: str) -> InlineKeyboardMarkup:
@@ -196,6 +213,25 @@ async def _drop_login():
     await login.close()
 
 
+async def _update_login_media(login, url: str):
+    """Перерисовывает QR (или текст) в сообщении входа при смене токена."""
+    caption = qr_caption()
+    markup = login_kb(url)
+    try:
+        if login.is_photo:
+            await login.msg.edit_media(
+                InputMediaPhoto(
+                    media=BufferedInputFile(qr_png(url), filename="qr.png"),
+                    caption=caption,
+                ),
+                reply_markup=markup,
+            )
+        else:
+            await login.msg.edit_text(caption, reply_markup=markup)
+    except TelegramAPIError:
+        pass
+
+
 async def _start_qr_login(message: Message):
     """Родной вход Telegram: кнопка → подтверждение в приложении → сессия готова."""
     global pending_login
@@ -208,20 +244,28 @@ async def _start_qr_login(message: Message):
         await message.answer(f"❌ Не удалось начать вход: <code>{esc(str(e)[:200])}</code>")
         return
 
-    text = LOGIN_TEXT + ("\n\n" + BUILTIN_NOTE if API_SOURCE == "builtin" else "")
+    caption = qr_caption()
+    login.is_photo = True
     try:
-        msg = await message.answer(text, reply_markup=login_kb(url))
+        msg = await message.answer_photo(
+            BufferedInputFile(qr_png(url), filename="qr.png"),
+            caption=caption,
+            reply_markup=login_kb(url),
+        )
     except TelegramAPIError:
-        # если Telegram не принял tg:// в кнопке — показываем ссылку текстом
-        msg = await message.answer(text + f"\n\n🔗 <code>{esc(url)}</code>")
+        # клиент/API не принял фото или tg:// в кнопке — уходим в текст со ссылкой
+        login.is_photo = False
+        try:
+            msg = await message.answer(
+                caption + f"\n\n🔗 <code>{esc(url)}</code>", reply_markup=login_kb(url)
+            )
+        except TelegramAPIError:
+            msg = await message.answer(caption + f"\n\n🔗 <code>{esc(url)}</code>")
     login.msg = msg
     pending_login = login
 
     async def on_refresh(new_url: str):
-        try:
-            await msg.edit_text(text, reply_markup=login_kb(new_url))
-        except TelegramAPIError:
-            pass
+        await _update_login_media(login, new_url)
 
     async def waiter():
         global pending_login
@@ -410,8 +454,12 @@ async def _complete_login(message: Message):
         "<i>Для облака: /session → строку в переменную SESSION, чтобы вход сохранился после редеплоя.</i>"
     )
     if login.msg is not None:
+        empty_markup = InlineKeyboardMarkup(inline_keyboard=[])
         try:
-            await login.msg.edit_text(done_text, reply_markup=None)
+            if login.is_photo:
+                await login.msg.edit_caption(caption=done_text, reply_markup=empty_markup)
+            else:
+                await login.msg.edit_text(done_text, reply_markup=empty_markup)
             return
         except TelegramAPIError:
             pass
