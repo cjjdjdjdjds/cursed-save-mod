@@ -63,6 +63,10 @@ async def main() -> None:
         )
         sys.exit(1)
 
+    # Health-сервер поднимаем до сетевых вызовов: облака (Render Web Service)
+    # ждут открытый порт в первые секунды после старта контейнера.
+    health = await start_health_server()
+
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
@@ -72,10 +76,10 @@ async def main() -> None:
         await bot.get_me()
     except Exception as e:  # noqa: BLE001
         log.error(f"Токен не принят Telegram: {e}")
+        if health is not None:
+            await health.cleanup()
         await bot.session.close()
         sys.exit(1)
-
-    health = await start_health_server()
 
     delay = 3
     while True:
