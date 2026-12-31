@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -33,9 +34,30 @@ async def start_health_server():
         log.warning("PORT задан, но aiohttp недоступен — health-сервер не запущен")
         return None
 
+    def dumps(data):
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    endpoints = ["/", "/healthz", "/status"]
+    info = {
+        "app": "tg-save-mod",
+        "version": "telegram",
+        "endpoints": endpoints,
+        "hint": (
+            "Это Telegram-версия мода. Диагностика VK-версии — на её собственном "
+            "сервисе в Render (там тоже есть /status)."
+        ),
+    }
+
+    async def not_found(request):
+        return web.json_response(
+            dict(info, error="not found", path=request.path), status=404, dumps=dumps
+        )
+
     app = web.Application()
-    app.router.add_get("/", lambda _: web.Response(text="SAVE mod is running"))
+    app.router.add_get("/", lambda _: web.json_response(info, dumps=dumps))
     app.router.add_get("/healthz", lambda _: web.Response(text="ok"))
+    app.router.add_get("/status", lambda _: web.json_response(info, dumps=dumps))
+    app.router.add_route("*", "/{tail:.*}", not_found)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(port))

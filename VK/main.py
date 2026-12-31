@@ -69,20 +69,54 @@ HEALTH_HINT = (
 )
 
 
+def _dumps(data) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
 async def start_health_server(vk: "VK | None" = None):
     """Нужен только если хостинг требует порт (Render Web Service)."""
     port = os.getenv("PORT")
     if not port:
         return None
     app = web.Application()
-    app.router.add_get("/", lambda _: web.Response(text="VK save mod is running"))
+    endpoints = ["/", "/healthz", "/status"]
+
+    async def root(_):
+        return web.json_response(
+            {
+                "app": "vk-save-mod",
+                "version": "vk",
+                "endpoints": endpoints,
+                "status": diag_snapshot(),
+            },
+            dumps=_dumps,
+        )
+
+    async def not_found(request):
+        return web.json_response(
+            {
+                "error": "not found",
+                "app": "vk-save-mod",
+                "path": request.path,
+                "endpoints": endpoints,
+                "hint": (
+                    "Если тут 404 — возможно, ты открыл URL другого сервиса "
+                    "(например Telegram-версии). Точный адрес: Render → сервис → ссылка сверху."
+                ),
+            },
+            status=404,
+            dumps=_dumps,
+        )
+
+    app.router.add_get("/", root)
     app.router.add_get("/healthz", lambda _: web.Response(text="ok"))
     app.router.add_get(
         "/status",
         lambda _: web.json_response(
-            diag_snapshot(), dumps=lambda d: json.dumps(d, ensure_ascii=False, indent=2)
+            dict(diag_snapshot(), app="vk-save-mod", endpoints=endpoints), dumps=_dumps
         ),
     )
+    app.router.add_route("*", "/{tail:.*}", not_found)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(port)).start()
