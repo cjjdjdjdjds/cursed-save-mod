@@ -55,6 +55,8 @@ class FakeSession(BaseSession):
         self.sent = []
         self.answered = []
         self.deleted = []
+        self.photos = []
+        self.edited_media = []
 
     async def close(self):
         pass
@@ -77,6 +79,28 @@ class FakeSession(BaseSession):
                 date=datetime.now(timezone.utc),
                 chat=Chat(id=method.chat_id, type=ChatType.PRIVATE),
                 text=method.text,
+            )
+            return msg.as_(bot)
+        if name == "SendPhoto":
+            self.last_markup = method.reply_markup
+            self.photos.append(method.caption or "")
+            self.answered.append(method.caption or "")
+            MSG_ID[0] += 1
+            msg = Message(
+                message_id=MSG_ID[0],
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=method.chat_id, type=ChatType.PRIVATE),
+                caption=method.caption,
+            )
+            return msg.as_(bot)
+        if name == "EditMessageMedia":
+            self.edited_media.append(type(method.media).__name__)
+            self.answered.append(getattr(method.media, "caption", "") or "")
+            msg = Message(
+                message_id=1,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=OWNER_ID, type=ChatType.PRIVATE),
+                caption=getattr(method.media, "caption", None),
             )
             return msg.as_(bot)
         if name == "EditMessageText":
@@ -339,14 +363,19 @@ async def run():
     orig_start, orig_wait = LoginSession.start_qr, LoginSession.wait_qr
     LoginSession.start_qr, LoginSession.wait_qr = fake_start_qr, fake_wait_qr
     try:
+        photos_before = len(bot.session.photos)
         await send("/login")
+        check("приходит QR-картинка", len(bot.session.photos) == photos_before + 1)
+        check("в подписи — инструкция «Устройства → Подключить»",
+              "Устройства" in bot.session.photos[-1], bot.session.photos[-1][:120])
         markup = getattr(bot.session, "last_markup", None)
         button = markup.inline_keyboard[0][0] if markup else None
         check("кнопка «Подключить» с tg://login",
               button is not None and button.url == "tg://login?token=TESTTOKEN"
               and "Подключить" in button.text,
               str(button))
-        check("инструкция про окно Telegram", "Подключить устройство" in last())
+        check("инструкция про окно Telegram",
+              "Подключить устройство" in bot.session.photos[-1], bot.session.photos[-1][:150])
         await asyncio.sleep(0.05)
         check("фоновый вход сообщает о сбое", "Вход не завершён" in last(), last())
     finally:
@@ -381,6 +410,12 @@ async def run():
     login3.qr = FakeQR([RuntimeError("boom")])
     result3 = await login3.wait_qr()
     check("ошибка QR возвращается текстом", result3.startswith("error:"), result3)
+
+    # --- QR-генератор ---
+    from qr import qr_png
+
+    png = qr_png("tg://login?token=TEST")
+    check("qr_png отдаёт PNG", png.startswith(b"\x89PNG") and len(png) > 300, str(len(png)))
 
     on_out = fake.handler("NewMessage", True)
     on_in = fake.handler("NewMessage", False)

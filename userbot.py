@@ -431,6 +431,7 @@ class LoginSession:
         self.qr = None
         self.msg = None
         self.task = None
+        self.is_photo = False
 
     # ---- вход по QR / ссылке tg://login (родной диалог Telegram) ----
     async def start_qr(self) -> str:
