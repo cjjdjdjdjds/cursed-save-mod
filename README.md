@@ -161,7 +161,7 @@ python tests/smoke_test.py
 cd VK
 pip install -r requirements.txt pyflakes
 python -m pyflakes *.py tests/smoke_test.py
-python tests/smoke_test.py     # 66 проверок, сеть не нужна
+python tests/smoke_test.py     # 78 проверок, сеть не нужна
 ```
 Подробности — в [`VK/README.md`](VK/README.md) (токен пользователя, `/mute`, `/dox`, `/bold`, `/autoresponse`, `/check`, деплой на Render/Docker).
 
