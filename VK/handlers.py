@@ -378,10 +378,13 @@ class VKMod:
     async def cmd_status(self, msg: dict, args: str):
         ar = storage.get_autoresponse()
         mute_list = storage.get_muted_list()
+        info = getattr(self.vk, "info", None)
+        token_line = f"🔑 Токен: {info()}" if callable(info) else "🔑 Токен: —"
         lines = [
             "📊 Статус мода",
             "",
             f"🆔 Владелец: {OWNER_ID}",
+            token_line,
             f"🅱️ Жирный: {'ВКЛ' if storage.is_bold() else 'ВЫКЛ'}",
             "🤖 Автоответ: " + (
                 f"ВКЛ — «{ar['text']}», {ar['cooldown_minutes']} мин." if ar["enabled"] else "ВЫКЛ"

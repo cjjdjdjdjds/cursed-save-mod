@@ -7,7 +7,7 @@ import sys
 
 from aiohttp import web
 
-from config import LP_WAIT, OWNER_ID, VK_TOKEN
+from config import LP_WAIT, OWNER_ID, VK_TOKENS
 from handlers import VKMod, parse_message_event
 from vk_api import QUOTA_CODES, LongPollFailed, VK, VKError, is_transient
 
@@ -122,7 +122,7 @@ async def longpoll_loop(vk: VK, mod: VKMod, stop: asyncio.Event):
 
 
 async def main():
-    if not VK_TOKEN:
+    if not VK_TOKENS:
         log.error(
             "VK_TOKEN не задан. Нужен токен пользователя (не сообщества) — ссылка на "
             "авторизацию есть в README, раздел «Токен»."
@@ -130,7 +130,11 @@ async def main():
         sys.exit(1)
 
     health = await start_health_server()
-    vk = VK(VK_TOKEN)
+    vk = VK(VK_TOKENS)
+    if len(VK_TOKENS) > 1:
+        log.info(f"Пул токенов: {len(VK_TOKENS)} — при ошибке 2222/5 мод переключится на резервный")
+    else:
+        log.info("Токенов в пуле: 1 (добавь VK_TOKENS через запятую, чтобы переживать квоту)")
 
     try:
         me = await verify_token(vk)
