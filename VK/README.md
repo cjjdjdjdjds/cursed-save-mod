@@ -273,6 +273,12 @@ CI в `.github/workflows/ci.yml` гоняет оба набора (Telegram и V
 
 ### 1. Открой `/status` сервиса
 
+> `/status` отдаёт **404**? Значит открыт URL другого сервиса (например Telegram-версии
+> `cursed-save-mod.onrender.com` вместо VK `cursed-save-mod-vk.onrender.com`).
+> Открой корень `/` — он отвечает JSON с полем `"app"`: `vk-save-mod` — это нужный
+> сервис, `tg-save-mod` — Telegram-версия. Точный адрес: Render → сервис → ссылка
+> вверху страницы. Незнакомые пути теперь отдают 404 с подсказкой, а не пустую страницу.
+
 На Render: `https://<имя-сервиса>.onrender.com/status` — отдаёт JSON без секретов:
 
 ```json
