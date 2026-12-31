@@ -197,8 +197,42 @@ VK Admin уже отключали): в vkhost выбери другой кли�
 ### Render
 
 1. New → Blueprint → выбери репозиторий, в поле *Blueprint Path* укажи `VK/render.yaml`.
-2. Введи `VK_TOKEN` (sync: false — секрет в git не попадёт).
-3. Deploy. `/healthz` отвечает `ok`, в логах — «Long Poll запущен».
+2. Deploy. Открой сервис → **Environment** и заполни `VK_TOKEN` / `VK_TOKENS`
+   (в blueprint они объявлены как `sync: false`, поэтому значения вводятся в дашборде
+   и в git не попадают).
+3. `/healthz` отвечает `ok`, в логах — «Long Poll запущен» и «Токен рабочий».
+
+#### Переменная окружения или Environment Group?
+
+- **Обычная переменная** (Service → Environment → *Add variable*, или *Import from .env*,
+  куда можно вставить содержимое `VK/.env` целиком) — то, что нужно здесь: сервис один,
+  значения его собственные.
+- **Environment Group** (левое меню *Environment Groups* → *New Environment Group*)
+  нужен, если один и тот же набор переменных делят **несколько** сервисов — например
+  Telegram-мод и VK-мод, или два инстанса. Тогда меняешь токен в одном месте, а
+  Render перезапускает все привязанные сервисы.
+
+Если хочется группы — в `render.yaml` это так:
+
+```yaml
+envVarGroups:
+  - name: save-mod-secrets
+    envVars:
+      - key: VK_TOKEN
+        sync: false
+      - key: VK_TOKENS
+        sync: false
+
+services:
+  - type: web
+    name: cursed-save-mod-vk
+    envVars:
+      - fromGroup: save-mod-secrets
+```
+
+Важно: при совпадении ключа переменная, заданная **у самого сервиса**, всегда
+перекрывает значение из группы. Значения секретов в `render.yaml` не пиши —
+только `sync: false`.
 
 ### Docker (любой VPS/Railway)
 
