@@ -387,13 +387,54 @@ userbot = Userbot()
 
 # ---------- авторизация (мастер /login в боте) ----------
 class LoginSession:
-    """Одноразовый клиент на время ввода номера/кода/пароля."""
+    """Одноразовый клиент на время входа: QR/кнопка «Подключить» или номер+код."""
 
     def __init__(self):
         self.client: TelegramClient | None = None
         self.phone: str = ""
-        self.stage: str = ""  # phone | code | password
+        self.stage: str = ""  # qr | phone | code | password
+        self.qr = None
+        self.msg = None
+        self.task = None
 
+    # ---- вход по QR / ссылке tg://login (родной диалог Telegram) ----
+    async def start_qr(self) -> str:
+        """Готовит QR-токен и возвращает tg://login-ссылку для кнопки."""
+        if _need_credentials():
+            raise RuntimeError("API_ID/API_HASH не заданы")
+        self.client = TelegramClient(StringSession(), API_ID, API_HASH, **DEVICE)
+        await self.client.connect()
+        self.qr = await self.client.qr_login()
+        self.stage = "qr"
+        return self.qr.url
+
+    async def wait_qr(self, on_refresh=None, timeout: float = 25.0) -> str:
+        """Ждёт подтверждения в Telegram.
+
+        Возвращает: 'ok' | 'password' | 'error:<текст>'.
+        on_refresh(url) вызывается, когда токен истёк и QR перевыпущен.
+        """
+        while True:
+            try:
+                await self.qr.wait(timeout=timeout)
+                return "ok"
+            except asyncio.TimeoutError:
+                try:
+                    await self.qr.recreate()
+                except Exception as e:  # noqa: BLE001
+                    return f"error:{e}"
+                if on_refresh is not None:
+                    try:
+                        await on_refresh(self.qr.url)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except SessionPasswordNeededError:
+                self.stage = "password"
+                return "password"
+            except Exception as e:  # noqa: BLE001
+                return f"error:{e}"
+
+    # ---- вход по номеру и коду (запасной путь) ----
     async def send_code(self, phone: str):
         if _need_credentials():
             raise RuntimeError("API_ID/API_HASH не заданы")
