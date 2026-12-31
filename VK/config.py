@@ -4,8 +4,29 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Токен пользователя VK (standalone). Только он даёт доступ к личным диалогам.
-VK_TOKEN = (os.getenv("VK_TOKEN") or os.getenv("VK_ACCESS_TOKEN") or "").strip()
+
+def _split_tokens(raw: str):
+    return [t.strip() for t in raw.replace(";", ",").replace("\n", ",").split(",") if t.strip()]
+
+
+def _collect_tokens():
+    """Пул токенов: VK_TOKENS (через запятую) + одиночный VK_TOKEN.
+
+    Каждый токен выдан своим приложением-клиентом (Kate Mobile, VK Me, iPhone…),
+    а квота VK считается на приложение. Поэтому при ошибке 2222 мод переключается
+    на следующий токен из пула — это и есть «работает без квоты».
+    """
+    tokens = _split_tokens(os.getenv("VK_TOKENS") or "")
+    single = (os.getenv("VK_TOKEN") or os.getenv("VK_ACCESS_TOKEN") or "").strip()
+    if single and single not in tokens:
+        tokens.insert(0, single)
+    return tokens
+
+
+VK_TOKENS = _collect_tokens()
+
+# Первый токен пула — для обратной совместимости и логов.
+VK_TOKEN = VK_TOKENS[0] if VK_TOKENS else ""
 
 # Единственный владелец: все команды только для него.
 try:

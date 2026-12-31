@@ -12,7 +12,7 @@ import handlers  # noqa: E402
 from config import OWNER_ID  # noqa: E402
 from handlers import VKMod, attachment_url, parse_message_event  # noqa: E402
 from storage import Storage, storage  # noqa: E402
-from vk_api import VKError, is_transient  # noqa: E402
+from vk_api import VK, VKError, is_transient, should_switch_token  # noqa: E402
 from utils import (  # noqa: E402
     parse_autoresponse_args,
     parse_spam_args,
@@ -159,6 +159,29 @@ def main():
         check("ошибка 5 (плохой токен) — сразу наверх", fatal is True)
     finally:
         asyncio.sleep = real_sleep
+
+    print("— пул токенов —")
+    check("2222 → берём другой токен", should_switch_token(2222) is True)
+    check("5 → берём другой токен", should_switch_token(5) is True)
+    check("7 (нет прав) → не переключаемся", should_switch_token(7) is False)
+    check("100 (плохой параметр) → не переключаемся", should_switch_token(100) is False)
+    pool = VK(["token-a", "token-b", "token-c"])
+    check("стартуем с первого", pool.token == "token-a" and pool.info() == "#1/3")
+    check("ротация → второй", pool.rotate() is True and pool.token == "token-b")
+    pool.rotate()
+    check("ротация по кругу", pool.token == "token-c")
+    pool.rotate()
+    check("вернулись к первому", pool.token == "token-a")
+    check("счётчик переключений", pool.switches == 3)
+    pool.rotate()  # ушли на резервный
+    pool._since_switch -= 10_000  # как будто сидим на нём давно
+    check("возврат на основной по таймеру", pool.maybe_return_to_primary() is True and pool.token == "token-a")
+    pool._since_switch -= 10_000
+    check("на основном возвращаться некуда", pool.maybe_return_to_primary() is False)
+
+    single = VK("only-one")
+    check("один токен — ротации нет", single.rotate() is False and single.token == "only-one")
+    check("info для одного", single.info() == "#1/1")
 
     print("— разбор аргументов —")
     c, t, err = parse_spam_args("5 привет мир")
@@ -314,6 +337,7 @@ def main():
     mod = VKMod(vk)
     run(mod.handle(msg("/status", mid=44)))
     check("/status", any("Статус мода" in t for _, t in vk.sent))
+    check("/status: строка про токен", any("🔑 Токен" in t for _, t in vk.sent))
 
     vk = FakeVK()
     mod = VKMod(vk)

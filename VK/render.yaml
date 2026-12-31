@@ -15,6 +15,8 @@ services:
     envVars:
       - key: VK_TOKEN
         sync: false
+      - key: VK_TOKENS
+        sync: false
       - key: VK_OWNER_ID
         value: "1076312001"
       - key: VK_API_VERSION

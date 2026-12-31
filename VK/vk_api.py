@@ -1,6 +1,8 @@
 """Минимальный асинхронный клиент VK API + User Long Poll."""
+import asyncio
 import logging
 import random
+import time
 
 import aiohttp
 
@@ -26,9 +28,27 @@ TRANSIENT_CODES = {1, 6, 9, 10, 14, 29, 2222}
 
 QUOTA_CODES = {2222}
 
+# При этих кодах имеет смысл взять другой токен из пула: токен мёртв (5)
+# или у приложения кончилась квота/лимит (2222, 6, 9, 29).
+TOKEN_SWITCH_CODES = {5, 6, 9, 29, 2222}
+
+# Пользовательский токен: не больше 3 запросов в секунду.
+MAX_RPS = 3.0
+MIN_INTERVAL = 1.0 / MAX_RPS
+
+# Кэш users.get: имена/профили не меняются каждую секунду, а запросы тратят квоту.
+USER_CACHE_TTL = 300
+
+# Через полчаса на резервном токене пробуем вернуться на основной: квота могла вернуться.
+SWITCH_BACK_AFTER = 1800
+
 
 def is_transient(error) -> bool:
     return getattr(error, "code", None) in TRANSIENT_CODES
+
+
+def should_switch_token(code) -> bool:
+    return code in TOKEN_SWITCH_CODES
 
 
 class LongPollFailed(Exception):
@@ -39,10 +59,57 @@ class LongPollFailed(Exception):
 
 
 class VK:
-    def __init__(self, token: str, version: str = API_VERSION):
-        self.token = token
+    def __init__(self, tokens, version: str = API_VERSION):
+        if isinstance(tokens, str):
+            tokens = [tokens]
+        self.tokens = [t for t in tokens if t] or [""]
+        self.index = 0
         self.version = version
         self.session: aiohttp.ClientSession | None = None
+        self._lock = asyncio.Lock()
+        self._last_call = 0.0
+        self._user_cache: dict = {}
+        self.switches = 0
+        self._since_switch = time.monotonic()
+
+    @property
+    def token(self) -> str:
+        return self.tokens[self.index]
+
+    def rotate(self) -> bool:
+        """Переключиться на следующий токен пула. False, если он единственный."""
+        if len(self.tokens) < 2:
+            return False
+        self.index = (self.index + 1) % len(self.tokens)
+        self.switches += 1
+        self._since_switch = time.monotonic()
+        log.warning(f"Переключаюсь на токен #{self.index + 1} из {len(self.tokens)}")
+        return True
+
+    def maybe_return_to_primary(self) -> bool:
+        """Спустя время пробуем вернуться на основной токен (квота могла восстановиться)."""
+        if self.index == 0:
+            return False
+        if time.monotonic() - self._since_switch < SWITCH_BACK_AFTER:
+            return False
+        self.index = 0
+        log.info("Пробую вернуться на основной токен")
+        return True
+
+    def info(self) -> str:
+        base = f"#{self.index + 1}/{len(self.tokens)}"
+        return base + (" (резервный)" if self.index else "")
+
+    def _masked(self, token: str) -> str:
+        return f"{token[:12]}…" if len(token) > 14 else "…"
+
+    async def _throttle(self):
+        async with self._lock:
+            now = time.monotonic()
+            wait = self._last_call + MIN_INTERVAL - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_call = time.monotonic()
 
     async def start(self):
         if self.session is None or self.session.closed:
@@ -56,17 +123,35 @@ class VK:
 
     # ---------- базовый вызов ----------
     async def call(self, method: str, **params):
+        """Запрос с лимитером и автоматическим переходом на резервный токен."""
         await self.start()
-        params["access_token"] = self.token
-        params["v"] = self.version
-        async with self.session.post(API_URL + method, data=params) as resp:
-            data = await resp.json(content_type=None)
-        if not isinstance(data, dict):
-            raise VKError(0, "неожиданный ответ API", method)
-        if "error" in data:
+        self.maybe_return_to_primary()
+        await self._throttle()
+
+        last_error = None
+        attempts = max(1, len(self.tokens))
+        for attempt in range(attempts):
+            params["access_token"] = self.token
+            params["v"] = self.version
+            async with self.session.post(API_URL + method, data=params) as resp:
+                data = await resp.json(content_type=None)
+            if not isinstance(data, dict):
+                raise VKError(0, "неожиданный ответ API", method)
+            if "error" not in data:
+                return data.get("response")
+
             err = data["error"]
-            raise VKError(err.get("error_code", 0), err.get("error_msg", "?"), method)
-        return data.get("response")
+            code = err.get("error_code", 0)
+            message = err.get("error_msg", "?")
+            last_error = VKError(code, message, method)
+            log.warning(
+                f"{method}: [{code}] {message} (токен {self.info()} {self._masked(self.token)})"
+            )
+            # квота/лимит/мёртвый токен → пробуем следующий из пула
+            if attempt < attempts - 1 and should_switch_token(code) and self.rotate():
+                continue
+            raise last_error
+        raise last_error or VKError(0, "не удалось выполнить запрос", method)
 
     # ---------- сообщения ----------
     async def send(self, peer_id: int, text: str, **kwargs) -> int | None:
@@ -117,8 +202,18 @@ class VK:
 
     # ---------- пользователи ----------
     async def users_get(self, user_ids, fields: str = ""):
-        resp = await self.call("users.get", user_ids=user_ids, fields=fields, name_case="nom")
-        return resp or []
+        key = (str(user_ids), fields)
+        cached = self._user_cache.get(key)
+        if cached and time.time() - cached[0] < USER_CACHE_TTL:
+            return cached[1]
+        resp = await self.call("users.get", user_ids=user_ids, fields=fields, name_case="nom") or []
+        # кэшируем только успешные непустые ответы
+        if resp:
+            self._user_cache[key] = (time.time(), resp)
+        return resp
+
+    def clear_user_cache(self):
+        self._user_cache.clear()
 
     # ---------- long poll ----------
     async def lp_server(self):
