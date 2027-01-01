@@ -561,6 +561,79 @@ def main():
     run(mod.handle(msg("/mute 1076312001", peer=1, mid=62)))
     check("себя мутить нельзя", st.is_muted(OWNER_ID) is False)
 
+    print("— самовосстановление и диагностика (main.py) —")
+    import time as _time
+
+    import main as M
+
+    now = _time.time()
+
+    def state(**kw):
+        M.STATE.update(
+            {
+                "started": now - 3600,
+                "events": 0,
+                "messages": 0,
+                "commands": 0,
+                "last_event": 0.0,
+                "last_command": "",
+                "last_error": "",
+                "lp_restarts": 0,
+                "lp_polls": 40,
+                "lp_crashes": 0,
+                "last_poll_ok": now - 10,
+                "token_ok": True,
+                "token_checked": now,
+                "messages_scope": True,
+                "active_token": "#1/1",
+                "mod_stats": {},
+                "owner": "",
+            }
+        )
+        M.STATE.update(kw)
+
+    state()
+    check("verdict: поллит, событий нет → подсказка про OWNER_ID",
+          "VK_OWNER_ID" in M.verdict(now))
+    state(last_poll_ok=now - 900)
+    check("verdict: оглох → «long poll не отвечает»", "long poll не отвечает" in M.verdict(now))
+    check("is_deaf: молчание 15 мин = глухой", M.is_deaf(now) is True)
+    state(token_ok=False)
+    check("verdict: мёртвый токен", "не принимает токен" in M.verdict(now))
+    state(messages_scope=False)
+    check("verdict: нет права messages", "права messages" in M.verdict(now))
+    state(last_event=now - 30)
+    check("verdict: события идут → «работает»", M.verdict(now).startswith("работает"))
+    state(lp_polls=0, last_poll_ok=0.0)
+    check("verdict: ещё не поллил → ждём ключи", "ни разу не ответил" in M.verdict(now))
+
+    state()
+    snap = M.diag_snapshot()
+    check("snapshot: lp/вердикт/токен на месте",
+          {"lp", "verdict", "token_ok", "token_checked_age_sec"} <= set(snap))
+    check("snapshot: lp.deaf считается", snap["lp"]["deaf"] is False)
+
+    # супервизор обязан перезапустить упавший long poll
+    state()
+    calls = []
+
+    async def flaky_loop(vk_, mod_, stop_):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("long poll умер")
+        stop_.set()
+
+    real_loop = M.longpoll_loop
+    M.longpoll_loop = flaky_loop
+    try:
+        run(M.supervise(object(), object(), asyncio.Event()))
+    finally:
+        M.longpoll_loop = real_loop
+    check("супервизор: цикл перезапущен после падения", len(calls) == 2)
+    check("супервизор: падение учтено в статистике", M.STATE["lp_crashes"] >= 1)
+    check("супервизор: причина в last_error", "long poll упал" in M.STATE["last_error"])
+    state()
+
     print()
     print(f"Пройдено: {PASS}, провалено: {FAIL}")
     return 1 if FAIL else 0

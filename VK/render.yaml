@@ -25,3 +25,9 @@ services:
         value: "25"
       - key: VK_DATA_FILE
         value: /app/data/data.json
+      # Через сколько секунд без успешного ответа long poll считать себя «глухим»
+      - key: VK_DEAF_AFTER
+        value: "300"
+      # Через сколько секунд глухоты перезапускать процесс (0 — не перезапускать)
+      - key: VK_RESTART_AFTER
+        value: "1800"
