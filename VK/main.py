@@ -31,6 +31,11 @@ STATE = {
     "last_command": "",
     "last_error": "",
     "lp_restarts": 0,
+    "lp_polls": 0,
+    "lp_crashes": 0,
+    "last_poll_ok": 0.0,
+    "token_ok": None,
+    "token_checked": 0.0,
     "messages_scope": None,
     "active_token": "",
     "mod_stats": {},
@@ -44,6 +49,65 @@ QUOTA_HINT = (
     "вернётся. Если ошибка не уходит часами — получи токен от другого клиента "
     "или от своего приложения."
 )
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+# Сколько секунд без успешного опроса long poll считать «глухотой» и
+# через сколько глухоты перезапускать процесс (Render поднимет заново).
+DEAF_AFTER = _env_int("VK_DEAF_AFTER", 300)
+RESTART_AFTER = _env_int("VK_RESTART_AFTER", 1800)
+
+
+def is_deaf(now: float | None = None) -> bool:
+    """Long poll не отвечает дольше DEAF_AFTER секунд при живом процессе."""
+    now = time.time() if now is None else now
+    last = STATE["last_poll_ok"] or STATE["started"]
+    return bool(last) and now - last > DEAF_AFTER
+
+
+def verdict(now: float | None = None) -> str:
+    """Одна фраза: почему мод молчит (и молчит ли)."""
+    now = time.time() if now is None else now
+    if STATE["messages_scope"] is False:
+        return (
+            "у токена НЕТ права messages — события long poll не придут. "
+            "Нужен токен от Kate Mobile/VFeed/Звонков, а не Маруся/Сферум/Почта."
+        )
+    if STATE["token_ok"] is False:
+        return (
+            "VK не принимает токен (код 5/4) — он истёк или отозван. "
+            "Перевыпусти токен и обнови VK_TOKEN."
+        )
+    if not STATE["started"] or now - STATE["started"] < 60:
+        return "только запустился, ждём первые события"
+    if STATE["last_event"] and now - STATE["last_event"] < 600:
+        return "работает: события доходят"
+    if not STATE["lp_polls"] and not STATE["last_poll_ok"]:
+        return (
+            "long poll ещё ни разу не ответил VK: ждём ключи сервера. "
+            f"Последняя ошибка: {STATE['last_error'] or 'нет'}"
+        )
+    if is_deaf(now):
+        last = STATE["last_poll_ok"] or STATE["started"]
+        return (
+            f"long poll не отвечает {int(now - last)} с — VK не отдаёт данные по этому "
+            f"токену/адресу. Последняя ошибка: {STATE['last_error'] or 'нет'}"
+        )
+    if not STATE["last_event"]:
+        return (
+            "long poll жив, но событий ещё не было: напиши команду с аккаунта "
+            "VK_OWNER_ID (с другого аккаунта мод не отвечает)."
+        )
+    age = int(now - STATE["last_event"])
+    if age > 3600:
+        return f"события были давно ({age // 60} мин назад) — скорее всего в чате тишина"
+    return "работает: события доходят"
 
 
 def diag_snapshot() -> dict:
@@ -60,6 +124,16 @@ def diag_snapshot() -> dict:
         "last_event_age_sec": int(now - STATE["last_event"]) if STATE["last_event"] else None,
         "last_command": STATE["last_command"],
         "last_error": STATE["last_error"],
+        "lp": {
+            "polls": STATE["lp_polls"],
+            "restarts": STATE["lp_restarts"],
+            "crashes": STATE["lp_crashes"],
+            "last_poll_ok_age_sec": int(now - STATE["last_poll_ok"]) if STATE["last_poll_ok"] else None,
+            "deaf": is_deaf(now),
+        },
+        "token_ok": STATE["token_ok"],
+        "token_checked_age_sec": int(now - STATE["token_checked"]) if STATE["token_checked"] else None,
+        "verdict": verdict(now),
         "mod": STATE["mod_stats"],
         "account": STATE["owner"],
         "hint": HEALTH_HINT if not STATE["last_event"] else "события доходят",
@@ -194,6 +268,8 @@ async def longpoll_loop(vk: VK, mod: VKMod, stop: asyncio.Event):
                 await sleep_with_backoff(e, 5, stop, cap=60)
                 break
 
+            STATE["lp_polls"] += 1
+            STATE["last_poll_ok"] = time.time()
             ts = data.get("ts", ts)
             updates = data.get("updates", [])
             if updates:
@@ -221,6 +297,36 @@ async def longpoll_loop(vk: VK, mod: VKMod, stop: asyncio.Event):
                     await mod.handle(msg)
                 except Exception as e:  # noqa: BLE001
                     log.warning(f"handle: {e}")
+
+
+async def supervise(vk: VK, mod: VKMod, stop: asyncio.Event):
+    """Long poll не должен умирать тихо: упал — перезапускаем, оглох — перезапускаем процесс.
+
+    Сценарий, который это лечит: сервис на Render показывает Live, /healthz отвечает ok,
+    но long poll уже не опрашивает VK — команды не приходят, а панель «всё зелёное».
+    """
+    while not stop.is_set():
+        try:
+            await longpoll_loop(vk, mod, stop)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            STATE["lp_crashes"] += 1
+            STATE["last_error"] = f"long poll упал: {e}"
+            log.exception("Long poll упал — перезапускаю через 5 с")
+        if stop.is_set():
+            return
+        silence = time.time() - (STATE["last_poll_ok"] or STATE["started"])
+        if RESTART_AFTER and silence > RESTART_AFTER and STATE["token_ok"] is not False:
+            log.error(
+                f"Long poll молчит {int(silence // 60)} мин (VK_RESTART_AFTER={RESTART_AFTER}) — "
+                "перезапускаю процесс, чтобы Render поднял контейнер с нуля"
+            )
+            try:
+                await vk.close()
+            finally:
+                os._exit(1)
+        await asyncio.sleep(5)
 
 
 async def main():
@@ -276,6 +382,31 @@ async def main():
 
     log.info(f"Команды доступны только id{OWNER_ID}")
 
+    # сразу считаем токен «проверенным», иначе /status будет долго показывать null
+    STATE["token_ok"] = me is not None
+    STATE["token_checked"] = time.time()
+    log.info(
+        f"Настройки самовосстановления: DEAF_AFTER={DEAF_AFTER} с, "
+        f"RESTART_AFTER={RESTART_AFTER or 'выкл'} с"
+    )
+
+    async def check_token_health():
+        """Живая проверка токена: /status должен отвечать «токен мёртв», а не «был жив при старте»."""
+        vk.clear_user_cache()
+        try:
+            users = await vk.users_get(OWNER_ID, "verified")
+            STATE["token_ok"] = bool(users)
+            if not users:
+                STATE["last_error"] = "VK не вернул профиль владельца — токен могли отозвать"
+        except VKError as e:
+            if e.code in (4, 5):
+                STATE["token_ok"] = False
+            STATE["last_error"] = f"проверка токена: {e}"
+        except Exception as e:  # noqa: BLE001
+            STATE["last_error"] = f"проверка токена: {e}"
+        finally:
+            STATE["token_checked"] = time.time()
+
     def on_command(name, msg):
         STATE["commands"] += 1
         STATE["last_command"] = f"/{name} peer={msg.get('peer_id')}"
@@ -292,19 +423,23 @@ async def main():
             pass
 
     async def watch():
-        """Если событий долго нет — подсказываем в логах, что смотреть."""
-        await asyncio.sleep(300)
+        """Раз в 5 минут проверяет, что мод не «Live, но глухой», и пишет причину в /status."""
+        await asyncio.sleep(120)
         while not stop.is_set():
-            if not STATE["last_event"]:
+            try:
+                await check_token_health()
+            except Exception as e:  # noqa: BLE001
+                log.debug(f"проверка токена: {e}")
+            text = verdict()
+            if is_deaf() or STATE["token_ok"] is False or STATE["messages_scope"] is False or not STATE["last_event"]:
                 log.warning(
-                    "За 5 минут не пришло ни одного события long poll. "
-                    f"messages_scope={STATE['messages_scope']}, токен {STATE['active_token']}. "
-                    "Открой /status на сервисе и сверься с чек-листом в README "
-                    "(раздел «Команды не работают»)."
+                    f"Диагностика: {text} | токен {STATE['active_token']}, "
+                    f"lp poll_ok_age={int(time.time() - STATE['last_poll_ok']) if STATE['last_poll_ok'] else None} с, "
+                    f"restarts={STATE['lp_restarts']}, crashes={STATE['lp_crashes']}"
                 )
-            await asyncio.sleep(600)
+            await asyncio.sleep(300)
 
-    task = asyncio.create_task(longpoll_loop(vk, mod, stop))
+    task = asyncio.create_task(supervise(vk, mod, stop))
     watcher = asyncio.create_task(watch())
     await stop.wait()
     log.info("Останавливаюсь…")
