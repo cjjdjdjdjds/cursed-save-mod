@@ -1,12 +1,18 @@
-# Render Blueprint: фоновый worker с long polling.
-# Внимание: у Render background worker — платный тип сервиса (free-тариф его не даёт).
-# Бесплатные варианты: Railway (trial-кредит) / VPS / локальный docker compose.
+# Render Blueprint: Telegram-версия мода (бот-панель + сессия аккаунта).
+#
+# type: web — как на free-тарифе: у сервиса есть URL, /healthz отвечает ok,
+# Render не считает сервис мёртвым. Long polling идёт из того же процесса.
+# (Фоновый worker у Render платный — если нужен именно он, поменяй type на worker
+#  и убери healthCheckPath/port-часть.)
 services:
-  - type: worker
+  - type: web
     name: cursed-save-mod
     runtime: docker
     dockerfilePath: ./Dockerfile
+    plan: free
     autoDeploy: true
+    healthCheckPath: /healthz
+    maxShutdownDelaySeconds: 60
     envVars:
       - key: TOKEN
         sync: false # значение вводится в дашборде Render, в git не попадает
@@ -14,3 +20,11 @@ services:
         value: "8549857532"
       - key: DATA_FILE
         value: /app/data/data.json
+      # Строка сессии — чтобы вход переживал редеплой (иначе /login заново)
+      - key: SESSION
+        sync: false
+      # Бэкап состояния в приватный GitHub Gist (замена постоянному диску)
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GIST_ID
+        sync: false
